@@ -150,3 +150,54 @@ def test_manifest_written_as_json_alongside_figures(fake_executor, tmp_path: Pat
     parsed = json.loads(manifest_path.read_text())
     assert parsed["date"] == "2026-05-22"
     assert set(parsed["figures"].keys()) == {"choropleth", "trajectory"}
+
+
+def test_resolve_vault_base_prefers_vault_home(tmp_path: Path):
+    """VAULT_HOME overrides both ~/GitRepo/obsidian-vault and DROPBOX_ROOT."""
+    from scripts.weekly_figures import _resolve_vault_base
+
+    home = tmp_path / "home"
+    (home / "GitRepo" / "obsidian-vault").mkdir(parents=True)
+    custom = tmp_path / "custom-vault"
+
+    resolved = _resolve_vault_base(
+        env={"VAULT_HOME": str(custom), "DROPBOX_ROOT": str(tmp_path / "dbx")},
+        home=home,
+    )
+    assert resolved == custom
+
+
+def test_resolve_vault_base_uses_gitrepo_before_dropbox_root(tmp_path: Path):
+    """Decoupled ~/GitRepo/obsidian-vault wins when present and VAULT_HOME is unset."""
+    from scripts.weekly_figures import _resolve_vault_base
+
+    home = tmp_path / "home"
+    gitrepo = home / "GitRepo" / "obsidian-vault"
+    gitrepo.mkdir(parents=True)
+
+    resolved = _resolve_vault_base(
+        env={"DROPBOX_ROOT": str(tmp_path / "dbx")},
+        home=home,
+    )
+    assert resolved == gitrepo
+
+
+def test_resolve_vault_base_falls_back_to_dropbox_root_then_gitrepo(tmp_path: Path):
+    """Uses DROPBOX_ROOT when GitRepo checkout is absent, else defaults to GitRepo path."""
+    from scripts.weekly_figures import VAULT_QGIS_FIGURES, _resolve_vault_base
+
+    home = tmp_path / "home"
+    dbx = tmp_path / "dbx"
+
+    assert _resolve_vault_base(env={"DROPBOX_ROOT": str(dbx)}, home=home) == dbx / "obsidian-vault"
+    assert _resolve_vault_base(env={}, home=home) == home / "GitRepo" / "obsidian-vault"
+    assert VAULT_QGIS_FIGURES.parts[-4:] == ("wiki", "qgis", "figures", "weekly")
+
+
+def test_weekly_figures_has_no_machine_specific_vault_paths():
+    """Guard against re-introducing hardcoded H:/Dropbox or /Users/ vault paths."""
+    from scripts.weekly_figures import REPO_ROOT
+
+    src = (REPO_ROOT / "scripts" / "weekly_figures.py").read_text(encoding="utf-8")
+    assert "H:/Dropbox" not in src
+    assert "/Users/" not in src
