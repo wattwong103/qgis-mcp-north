@@ -16,10 +16,43 @@ import argparse
 import datetime as _dt
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VAULT_QGIS_FIGURES = Path("H:/Dropbox/obsidian-vault/wiki/qgis/figures/weekly")
+
+
+def _resolve_vault_base(
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Resolve the obsidian-vault root without machine-specific hardcoded paths.
+
+    Priority:
+    1. ``VAULT_HOME`` environment variable (expanded).
+    2. ``<home>/GitRepo/obsidian-vault`` when that directory exists.
+    3. ``<DROPBOX_ROOT>/obsidian-vault`` if ``DROPBOX_ROOT`` is set.
+    4. Default fallback ``<home>/GitRepo/obsidian-vault``.
+    """
+    environ = os.environ if env is None else env
+    home_dir = Path.home() if home is None else home
+
+    vault_home = environ.get("VAULT_HOME", "").strip()
+    if vault_home:
+        return Path(vault_home).expanduser()
+
+    gitrepo_vault = home_dir / "GitRepo" / "obsidian-vault"
+    if gitrepo_vault.is_dir():
+        return gitrepo_vault
+
+    dropbox_root = environ.get("DROPBOX_ROOT", "").strip()
+    if dropbox_root:
+        return Path(dropbox_root).expanduser() / "obsidian-vault"
+
+    return gitrepo_vault
+
+
+VAULT_QGIS_FIGURES = _resolve_vault_base() / "wiki" / "qgis" / "figures" / "weekly"
 
 # Default real-data paths — keep in sync with DESIGN.md §10 (GUFM inventory).
 _GUFM = Path.home() / "Dropbox" / "gufm"
