@@ -282,6 +282,12 @@ def test_configure_client_remote_uses_uvx(install_mod):
 
 def test_unknown_client_exits(install_mod, monkeypatch):
     """install.main() exits with an error when --clients lists an unknown client."""
+    # main() installs the plugin and runs setup_venv() before it validates --clients.
+    # Unstubbed, setup_venv() ran a real `uv sync` (pipeline extras only, no --frozen) on
+    # this repo's own .venv: it pruned pytest's dependencies mid-run and rewrote uv.lock,
+    # in the Dropbox-synced clone every machine shares (found with TASK-25).
+    monkeypatch.setattr(install_mod, "setup_venv", lambda: None)
+    monkeypatch.setattr(install_mod, "install_plugin", lambda profile: None)
     monkeypatch.setattr(sys, "argv", ["install.py", "--non-interactive", "--clients", "not-a-real-client"])
     with pytest.raises(SystemExit) as exc:
         install_mod.main()
@@ -349,6 +355,30 @@ def test_setup_venv_syncs_pipeline_extras(install_mod, monkeypatch):
 def test_tracked_mcp_json_never_gets_a_machine_path(install_mod, monkeypatch):
     monkeypatch.setenv("DROPBOX_ROOT", "H:/Dropbox")
     assert "env" not in install_mod._server_entry("cursor", remote=False, pass_env=False)
+
+
+def test_tracked_mcp_json_runs_isolated_with_pipeline_extras(install_mod):
+    # TASK-25. The repo (and its .venv) is Dropbox-synced across machines. A plain
+    # `uv run` from a Claude session on one PC re-syncs the .venv another PC built,
+    # and the rebuilt venv syncs back over it. --isolated never touches .venv;
+    # --frozen keeps uv.lock as is; the extras match what setup_venv() installs,
+    # so no tool loses its optional dependency.
+    entry = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["qgis-workflows"]
+    args = entry["args"]
+    assert entry["command"] == "uv"
+    assert args[0] == "run"
+    assert "--isolated" in args
+    assert "--frozen" in args
+    assert "--no-sync" not in args
+    for extra in install_mod.PIPELINE_EXTRAS:
+        assert extra in args
+        assert args[args.index(extra) - 1] == "--extra"
+    assert args[-1] == "qgis-mcp-workflows-server"
+    # Tracked file: nothing machine-specific (no absolute path, no env values).
+    assert not entry.get("env")
+    assert "cwd" not in entry
+    for arg in args:
+        assert not Path(arg).is_absolute() and ":" not in arg
 
 
 def test_project_local_config_never_gets_dropbox_root(install_mod, monkeypatch, tmp_path):

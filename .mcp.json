@@ -4,6 +4,18 @@
       "command": "uv",
       "args": [
         "run",
+        "--isolated",
+        "--frozen",
+        "--extra",
+        "pptx",
+        "--extra",
+        "network",
+        "--extra",
+        "duckdb",
+        "--extra",
+        "drm",
+        "--extra",
+        "trajectory",
         "qgis-mcp-workflows-server"
       ],
       "env": {}
