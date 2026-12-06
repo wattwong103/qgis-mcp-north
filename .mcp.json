@@ -4,7 +4,6 @@
       "command": "uv",
       "args": [
         "run",
-        "--isolated",
         "--frozen",
         "--extra",
         "pptx",
