@@ -371,6 +371,7 @@ class QgisMCPServer(QObject):
                 "clip": self.clip,
                 "voronoi": self.voronoi,
                 "make_grid": self.make_grid,
+                "mesh_cells": self.mesh_cells,
                 "run_recipe": self.run_recipe,
                 "apply_expression": self.apply_expression,
                 "zonal_stats": self.zonal_stats,
@@ -5956,6 +5957,57 @@ class QgisMCPServer(QObject):
             "extent": [float(value) for value in plan["extent"]],
             "grid_extent": [float(value) for value in plan["grid_extent"]],
             "id_field": ID_FIELD,
+        }
+
+    def mesh_cells(self, codes, output_path, id_field="mesh"):
+        """Write one JIS X 0410 cell polygon per code (TASK-26), on JGD2011.
+
+        The server has already refused bad, mixed-level and oversized code
+        lists; this re-checks with the same twin decoder so a direct dispatch
+        cannot write a wrong grid. Does not touch iface or the open project.
+        """
+        from .jismesh import MAX_CELLS, MESH_CRS, cell_bounds, check_codes
+
+        checked = check_codes(list(codes or []))
+        if checked["n_bad"] or checked["level"] is None:
+            raise Exception(
+                "MESH_CODE: codes must be level-3 or level-4 JIS mesh codes of one level, as text, "
+                f"e.g. not {', '.join(checked['bad'][:3]) or 'a mixed list'}. "
+                "Next: call qgis_mesh_cells, which checks the codes first"
+            )
+        if len(checked["codes"]) > MAX_CELLS:
+            raise Exception(f"MESH_TOO_MANY: {len(checked['codes'])} cells; at most {MAX_CELLS}. "
+                            "Next: split the codes into smaller lists")
+        mem = QgsVectorLayer(f"Polygon?crs={MESH_CRS}", "mesh_cells", "memory")
+        if not mem.isValid():
+            raise Exception("WRITE_FAILED: could not create the mesh layer")
+        with contextlib.suppress(Exception):
+            mem.setCrs(QgsCoordinateReferenceSystem(MESH_CRS))
+        provider = mem.dataProvider()
+        if not provider.addAttributes([QgsField(str(id_field), QVariant.String), QgsField("level", QVariant.Int)]):
+            raise Exception("WRITE_FAILED: could not add mesh fields")
+        mem.updateFields()
+        fields = mem.fields()
+        level = checked["level"]
+        features = []
+        boxes = []
+        for code in checked["codes"]:
+            x0, y0, x1, y1 = cell_bounds(code)
+            boxes.append((x0, y0, x1, y1))
+            ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0), QgsPointXY(x1, y1), QgsPointXY(x0, y1),
+                    QgsPointXY(x0, y0)]
+            feature = QgsFeature(fields)
+            feature.setAttributes([code, level])
+            feature.setGeometry(QgsGeometry.fromPolygonXY([ring]))
+            features.append(feature)
+        path_written = self._write_features(mem, features, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_output": len(features),
+            "level": level,
+            "extent": [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                       max(b[2] for b in boxes), max(b[3] for b in boxes)],
+            "crs": MESH_CRS,
         }
 
     def run_recipe(self, recipe, layer_path, output_path, crs=None, lon_field=None, lat_field=None):

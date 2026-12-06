@@ -242,6 +242,7 @@ WRITTEN_BY_MODEL: dict[str, Callable[[Any], list[str]]] = {
     "ClipResult": lambda r: [r.output_path],
     "VoronoiResult": lambda r: [r.output_path],
     "GridResult": lambda r: [r.output_path],
+    "MeshCellsResult": lambda r: [r.output_path],
     "ZonalStatsResult": lambda r: [r.output_path],
     "ExpressionResult": lambda r: [r.output_path],
     "RecipeResult": lambda r: [r.output_path],

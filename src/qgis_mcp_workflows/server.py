@@ -1501,6 +1501,31 @@ class GridResult(BaseModel):
     id_field: str
 
 
+class MeshCellsResult(BaseModel):
+    output_path: str
+    n_output: int
+    level: Annotated[int, Field(description="3 (1 km cells, 8-digit codes) or 4 (500 m cells, 9-digit codes).")]
+    cell_size_deg: Annotated[list[float], Field(description="[dlon, dlat] of one cell, in degrees.")]
+    extent: Annotated[list[float], Field(description="[lon_min, lat_min, lon_max, lat_max] of the cells written.")]
+    crs: str
+    id_field: Annotated[str, Field(description="Field holding each code as text; join on it with the same CSV.")]
+    n_blank: Annotated[int, Field(description="Blank cells in the code column, skipped.")]
+    n_duplicate: Annotated[int, Field(description="Codes listed more than once, written once.")]
+
+
+def _refuse_l3_mesh_asset(abs_out: str, tool: str) -> None:
+    """``assets/zones_mesh_l3.gpkg`` is the JIS L3 mesh from scripts/build_gufm_zones.py; no tool overwrites it."""
+    from qgis_mcp_workflows.helpers import bundled_asset
+
+    mesh = bundled_asset("assets", "zones_mesh_l3.gpkg")
+    if mesh and os.path.normcase(os.path.realpath(abs_out)) == os.path.normcase(os.path.realpath(mesh)):
+        raise InvalidArgumentError(
+            "output_path is assets/zones_mesh_l3.gpkg. That file is the JIS L3 mesh "
+            "from scripts/build_gufm_zones.py.",
+            next_step=f"pass a different output_path, then retry {tool}",
+        )
+
+
 def _require_grid_plan(extent, cell_m):
     """The cell plan, or an InvalidArgumentError / GridTooManyError before dispatch."""
     from qgis_mcp_workflows.errors import GridTooManyError
@@ -1576,7 +1601,6 @@ def qgis_make_grid(
     from qgis_mcp_workflows.errors import ExecutorError, GridCrsError, GridTooManyError
     from qgis_mcp_workflows.executors import get_executor
     from qgis_mcp_workflows.grid import ID_FIELD, normalize_crs
-    from qgis_mcp_workflows.helpers import bundled_asset
 
     plan = _require_grid_plan(extent, cell_m)
     auth = normalize_crs(crs)
@@ -1586,13 +1610,7 @@ def qgis_make_grid(
             next_step="pass a metre CRS, then retry qgis_make_grid",
         )
     abs_out = _geometry_output("qgis_make_grid", output_path)
-    mesh = bundled_asset("assets", "zones_mesh_l3.gpkg")
-    if mesh and os.path.normcase(os.path.realpath(abs_out)) == os.path.normcase(os.path.realpath(mesh)):
-        raise InvalidArgumentError(
-            "output_path is assets/zones_mesh_l3.gpkg. That file is the JIS L3 mesh "
-            "from scripts/build_gufm_zones.py.",
-            next_step="pass a different output_path, then retry qgis_make_grid",
-        )
+    _refuse_l3_mesh_asset(abs_out, "qgis_make_grid")
     params = {
         "extent": plan["extent"],
         "output_path": abs_out,
@@ -1623,6 +1641,111 @@ def qgis_make_grid(
         extent=list(result["extent"]) if "extent" in result else plan["extent"],
         grid_extent=list(result["grid_extent"]) if "grid_extent" in result else plan["grid_extent"],
         id_field=str(result["id_field"]) if result.get("id_field") else ID_FIELD,
+    )
+
+
+def _read_mesh_column(csv_path: str, mesh_field: str) -> list[str | None]:
+    """The ``mesh_field`` cells of ``csv_path`` as text, BOM-tolerant (``utf-8-sig``)."""
+    import csv as _csv
+
+    from qgis_mcp_workflows.errors import FieldNotFoundError
+
+    try:
+        with open(csv_path, encoding="utf-8-sig", newline="") as f:
+            reader = _csv.DictReader(f)
+            columns = reader.fieldnames or []
+            if mesh_field not in columns:
+                raise FieldNotFoundError(mesh_field, columns)
+            return [row[mesh_field] for row in reader]
+    except UnicodeDecodeError as err:
+        raise InvalidArgumentError(
+            f"value_csv {csv_path!r} is not UTF-8 text ({err.reason} at byte {err.start}).",
+            next_step="re-save it as UTF-8 (pandas: to_csv(path, encoding='utf-8')), then retry qgis_mesh_cells",
+        ) from None
+
+
+def _checked_mesh_codes(raw: list[str | None], mesh_field: str) -> dict:
+    """``jismesh.check_codes`` on a column, refusing bad, mixed-level, empty or oversized ones."""
+    from qgis_mcp_workflows import jismesh
+
+    checked = jismesh.check_codes(raw)
+    if checked["n_bad"]:
+        raise InvalidArgumentError(
+            f"value_csv has {checked['n_bad']} {mesh_field} value(s) that are not JIS mesh codes, "
+            f"e.g. {', '.join(checked['bad'])}. A code is 8 digits (1 km) or 9 digits (500 m), "
+            "written as text: no spaces, no '.0'.",
+            next_step="write the codes as text (pandas: read and write them with dtype=str), then retry qgis_mesh_cells",
+        )
+    levels = checked["levels"]
+    if levels[3] and levels[4]:
+        raise InvalidArgumentError(
+            f"value_csv mixes mesh levels (level 3: {levels[3]}, level 4: {levels[4]}); one file holds one level.",
+            next_step="split the CSV by code length (8 digits = 1 km, 9 digits = 500 m), then retry qgis_mesh_cells",
+        )
+    if not checked["codes"]:
+        raise InvalidArgumentError(
+            f"value_csv has no JIS mesh code in {mesh_field!r} ({checked['n_blank']} blank cells).",
+            next_step="name the column that holds the codes in mesh_field, then retry qgis_mesh_cells",
+        )
+    if len(checked["codes"]) > jismesh.MAX_CELLS:
+        raise InvalidArgumentError(
+            f"value_csv lists {len(checked['codes'])} cells; qgis_mesh_cells writes at most {jismesh.MAX_CELLS}.",
+            next_step="split the codes into smaller CSVs, then retry qgis_mesh_cells",
+        )
+    return checked
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_mesh_cells(
+    value_csv: Annotated[str, Field(description="CSV with a column of JIS mesh codes (the same CSV can hold the values to map).")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg or .geojson.")],
+    mesh_field: Annotated[str, Field(description="Column holding the codes, as text: 8 digits for 1 km cells, 9 for 500 m cells. The written key field has the same name.")] = "mesh",
+) -> MeshCellsResult:
+    """Write one polygon per Japan Standard Mesh (JIS X 0410) code in a CSV column.
+
+    When to use: values per 500 m or 1 km mesh cell (simulated vs GPS pickups,
+    census per cell) and no polygon file for those cells. Each cell is the exact
+    rectangle of its code, on JGD2011 (EPSG:6668). The key field holds the code
+    text, so ``qgis_compose_panels(zones_path=output_path, join_field=mesh_field)``
+    or ``qgis_render_choropleth`` joins the same CSV back. Levels 3 (8 digits)
+    and 4 (9 digits); one level per file. Blank cells are skipped, repeats are
+    written once, and anything else is refused with samples: codes are text, so
+    ``533946113.0`` and `` 533946113`` are not codes. Full mode only.
+
+    ``assets/zones_mesh_l3.gpkg`` stays the 1 km mesh from
+    ``scripts/build_gufm_zones.py``; this tool does not write that file.
+
+    Returns: ``MeshCellsResult`` with ``n_output``, ``level``, ``cell_size_deg``,
+    ``extent``, ``crs``, ``id_field``, ``n_blank`` and ``n_duplicate``.
+
+    Chains into: ``qgis_compose_panels``, ``qgis_render_choropleth``,
+    ``qgis_clip``, ``qgis_aggregate_to_zones``.
+    """
+    from qgis_mcp_workflows.executors import get_executor
+    from qgis_mcp_workflows.jismesh import CELL_DEG, MESH_CRS
+
+    abs_out = _geometry_output("qgis_mesh_cells", output_path)
+    _refuse_l3_mesh_asset(abs_out, "qgis_mesh_cells")
+    abs_csv = user_abs(value_csv)
+    _require_file("value_csv", abs_csv)
+    checked = _checked_mesh_codes(_read_mesh_column(abs_csv, mesh_field), mesh_field)
+    params = {"codes": checked["codes"], "output_path": abs_out, "id_field": mesh_field}
+    result = get_executor().dispatch("mesh_cells", params, timeout=300)
+    level = checked["level"]
+    return MeshCellsResult(
+        output_path=user_abs(result["output_path"]),
+        n_output=int(result["n_output"]),
+        level=level,
+        cell_size_deg=list(CELL_DEG[level]),
+        extent=list(result["extent"]),
+        crs=str(result.get("crs") or MESH_CRS),
+        id_field=mesh_field,
+        n_blank=checked["n_blank"],
+        n_duplicate=checked["n_duplicate"],
     )
 
 

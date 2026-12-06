@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **35 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **36 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -100,7 +100,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (35 workflow + 1 escape hatch)
+## 4. Tool surface (36 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -321,6 +321,39 @@ GridResult = {
 ```
 
 Chains into: `qgis_aggregate_to_zones`, `qgis_spatial_join`, `qgis_clip`, `qgis_render_choropleth`.
+
+#### `qgis_mesh_cells(value_csv: str, output_path: str, mesh_field: str = "mesh") → MeshCellsResult`
+
+Write one polygon per Japan Standard Mesh (JIS X 0410) code found in a CSV column (v1.27, TASK-26). It exists because mesh-cell maps were the most common gap in the 2026-10-30 recon, and the first target is PFLOW's sim-vs-GPS 500 m figure. Both PFLOW and GUFM drew cells by hand, since nothing turned a mesh-code column into polygons.
+
+**Codes.** Levels 3 (1 km, 8 digits) and 4 (500 m, 9 digits) are supported, one level per file. The digit ranges are:
+- first-order lat ≥ 30 and lon 22–53;
+- second-order digits 0–7, third-order digits 0–9;
+- quadrant 1–4 (1 SW, 2 SE, 3 NW, 4 NE).
+
+Codes are text. Nothing is trimmed or repaired, so `533946113.0` and ` 533946113` are refused with up to 5 samples and a hint to write codes with `dtype=str`. Blank cells are skipped and counted (`n_blank`). Repeats are written once and counted (`n_duplicate`). A column that mixes 8- and 9-digit codes is refused with the count of each. A column with no code, or more than 250,000 cells, is refused before dispatch.
+
+**Cells.** Each cell is the exact rectangle of its code: 1/120° lat × 1/80° lon for level 3, half of each for level 4, on JGD2011 (EPSG:6668), the datum the standard is defined on. The key field is named like `mesh_field` and holds the code text, so `qgis_compose_panels(zones_path=output_path, join_field=mesh_field)` joins the same CSV back. The second field is `level`.
+
+**Decoder.** The pure-Python decoder `jismesh.py` is kept as twin copies in the server and the plugin, like `grid.py`. Its tests pin it to PFLOW `spatial_bin` and GUFM `mobility.vocab` on nine codes, covering all four quadrants. The plugin re-checks the codes, so a direct dispatch cannot write a wrong grid.
+
+**Output and limits.** The output is `.gpkg` or `.geojson`, never `assets/zones_mesh_l3.gpkg`. Not in scope: counting points into cells (PFLOW counts with `spatial_bin`, and the tool never reads raw GPS), levels other than 3 and 4, and full grids over an extent. Full mode only.
+
+```python
+MeshCellsResult = {
+    "output_path": str,
+    "n_output": int,
+    "level": int,                       # 3 or 4
+    "cell_size_deg": [float, float],    # [dlon, dlat]
+    "extent": [float, float, float, float],  # lon/lat of the cells written
+    "crs": str,                         # "EPSG:6668"
+    "id_field": str,                    # = mesh_field
+    "n_blank": int,
+    "n_duplicate": int,
+}
+```
+
+Chains into: `qgis_compose_panels`, `qgis_render_choropleth`, `qgis_clip`, `qgis_aggregate_to_zones`.
 
 ### Styling (2)
 
