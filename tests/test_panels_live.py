@@ -395,3 +395,55 @@ def test_log_scale_puts_a_decade_midpoint_at_the_middle_colour(server_on, headle
         dpi=DPI, width_mm=120.0, height_mm=70.0)
     assert (res.groups[0].vmin, res.groups[0].vmax) == (1.0, 100.0)
     assert _centre(headless, out, res.panel_boxes_mm[0]) == _expected(headless, "Reds", 0.5)
+
+
+PIXEL = r'''
+from qgis.PyQt.QtGui import QImage
+img = QImage(PNG)
+result = img.pixelColor(int(X / 25.4 * PDPI), int(Y / 25.4 * PDPI)).name()
+'''
+
+
+def _pixel(headless, png, x_mm, y_mm, dpi=DPI):
+    return _run(headless, PIXEL, PNG=str(png), X=x_mm, Y=y_mm, PDPI=dpi)
+
+
+def _geojson(path, geometry):
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": "b"}, "geometry": geometry}]}), encoding="utf-8")
+    return str(path)
+
+
+def test_boundary_outline_is_drawn_over_the_panel_without_moving_the_frame(headless, zones, tmp_path):
+    # Its left edge runs along x = 139.05, A's centre line; it reaches far past A.
+    ring = [[139.05, 34.0], [141.0, 34.0], [141.0, 36.0], [139.05, 36.0], [139.05, 34.0]]
+    boundary = _geojson(tmp_path / "boundary.geojson", {"type": "Polygon", "coordinates": [ring]})
+    out = tmp_path / "boundary.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], extent=None,
+                   boundary_paths=[boundary], boundary_width_mm=1.5, boundary_color="#333333")
+    assert res["n_boundaries"] == 1
+    box = res["panel_boxes_mm"][0]
+    assert _centre(headless, out, box) == "#333333"
+    # A quarter in from the left is A's fill: the frame is still A, not the large boundary.
+    assert _pixel(headless, out, box[0] + 0.25 * box[2], box[1] + box[3] / 2) == _expected(headless, "Reds", 1.0)
+
+
+def test_a_point_boundary_file_is_refused(headless, zones, tmp_path):
+    points = _geojson(tmp_path / "points.geojson", {"type": "Point", "coordinates": [139.05, 35.05]})
+    with pytest.raises(ExecutorError, match=r"BOUNDARY_LAYER.*point.*Next:"):
+        _compose(headless, zones, tmp_path / "p.png", [{"values": {"A": 1.0}, "group": 0}], [_group()],
+                 boundary_paths=[points])
+
+
+@pytest.mark.parametrize(("outline", "fill_inside"), [("transparent", True), ("#000000", False)])
+def test_transparent_outline_leaves_cells_borderless(headless, zones, tmp_path, outline, fill_inside):
+    frame = [138.95, 34.95, 139.15, 35.15]
+    out = tmp_path / f"edge_{outline.strip('#')}.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], extent=frame,
+                   outline_color=outline, outline_width_mm=1.0, dpi=150)
+    x, y, w, h = res["panel_boxes_mm"][0]
+    scale = min(w / 0.2, h / 0.2)                       # mm per degree, the frame fitted into the panel
+    left = x + (w - 0.2 * scale) / 2                     # where the frame starts on the page
+    edge = left + (139.0 - frame[0]) * scale             # A's left edge
+    colour = _pixel(headless, out, edge + 0.4, y + h / 2, dpi=150)
+    assert (colour == _expected(headless, "Reds", 1.0)) is fill_inside

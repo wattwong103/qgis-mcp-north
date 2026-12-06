@@ -15,8 +15,10 @@ from qgis_mcp_workflows import provenance
 from qgis_mcp_workflows.errors import (
     ExecutorError,
     FieldNotFoundError,
+    InputFileNotFoundError,
     InvalidArgumentError,
     JoinError,
+    LayerNotFoundError,
     PluginOutdatedError,
 )
 from qgis_mcp_workflows.panels import GroupScale, group_scales, log_ticks, ticks
@@ -414,3 +416,55 @@ def test_a_panel_without_positive_values_renders_in_a_mixed_log_group(fake_execu
     result = _call(csv, tmp_path, value_fields=["a", "b"], rows=1, cols=2, scale="log")
     assert fake_executor.calls[-1][1]["panels"][1]["values"] == {}
     assert result.log_dropped == [0, 2]
+
+
+def _boundary_file(tmp_path, name="wards.gpkg"):
+    path = tmp_path / name
+    path.write_bytes(b"SQLite format 3\x00")
+    return str(path)
+
+
+def test_boundaries_are_dispatched_and_echoed(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "n_boundaries": 1}
+    wards = _boundary_file(tmp_path)
+    _call(csv_path, tmp_path, boundary_paths=[wards], boundary_width_mm=0.5, boundary_color="#111111")
+    params = fake_executor.calls[-1][1]
+    assert params["boundary_paths"] == [os.path.abspath(wards)]
+    assert (params["boundary_width_mm"], params["boundary_color"]) == (0.5, "#111111")
+
+
+def test_boundaries_stay_out_of_a_call_without_them(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    _call(csv_path, tmp_path)
+    assert "boundary_paths" not in fake_executor.calls[-1][1]
+
+
+def test_a_missing_boundary_file_is_refused_before_drawing(fake_executor, csv_path, tmp_path):
+    with pytest.raises(InputFileNotFoundError, match="boundary_paths"):
+        _call(csv_path, tmp_path, boundary_paths=[str(tmp_path / "nope.gpkg")])
+    assert _rendered(fake_executor) == []
+
+
+def test_an_old_plugin_that_ignores_boundaries_is_reported(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    with pytest.raises(PluginOutdatedError):
+        _call(csv_path, tmp_path, boundary_paths=[_boundary_file(tmp_path)])
+
+
+def test_boundary_layer_errors_keep_their_hint(fake_executor, csv_path, tmp_path):
+    wards = _boundary_file(tmp_path)
+
+    def unreadable(params):
+        raise ExecutorError("compose_panels", f"BOUNDARY_UNREADABLE: {params['boundary_paths'][0]}")
+
+    fake_executor.responses["compose_panels"] = unreadable
+    with pytest.raises(LayerNotFoundError, match=r"wards.gpkg"):
+        _call(csv_path, tmp_path, boundary_paths=[wards])
+
+    def points(params):
+        raise ExecutorError("compose_panels", "BOUNDARY_LAYER: x.geojson is a point layer; boundaries are "
+                                              "lines or polygons. Next: pass a line or polygon file")
+
+    fake_executor.responses["compose_panels"] = points
+    with pytest.raises(InvalidArgumentError, match=r"point layer.*Next:"):
+        _call(csv_path, tmp_path, boundary_paths=[wards])

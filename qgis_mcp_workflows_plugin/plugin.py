@@ -4538,6 +4538,9 @@ class QgisMCPServer(QObject):
         outline_width_mm=0.05,
         outline_color="#cccccc",
         dpi=300,
+        boundary_paths=None,
+        boundary_width_mm=0.25,
+        boundary_color="#333333",
         **kwargs,
     ):
         """A print layout of rows x cols map panels on linked colour scales (TASK-22).
@@ -4545,6 +4548,8 @@ class QgisMCPServer(QObject):
         Panels are row-major; ``panels[i] = {"values": {key: value}, "group": g}``.
         Every scale is decided by the caller (``groups[g]``: palette, vmin, vmax,
         ticks, label); this handler colours, lays out and exports.
+        ``boundary_paths`` are drawn as outlines over every panel (TASK-26) and
+        echoed as ``n_boundaries``, so a server can tell this plugin knows them.
         """
         project = QgsProject.instance()
         transient_ids = []
@@ -4577,6 +4582,10 @@ class QgisMCPServer(QObject):
                 project.addMapLayer(layer, False)
                 transient_ids.append(layer.id())
                 layers.append(layer)
+            boundaries = self._boundary_layers(boundary_paths, boundary_width_mm, boundary_color)
+            for boundary in boundaries:
+                project.addMapLayer(boundary, False)
+                transient_ids.append(boundary.id())
 
             panel_rects = None
             if extents is not None:
@@ -4642,7 +4651,7 @@ class QgisMCPServer(QObject):
                 layout.addLayoutItem(m)
                 m.attemptMove(QgsLayoutPoint(box[0], box[1], mm))
                 m.attemptResize(QgsLayoutSize(box[2], box[3], mm))
-                m.setLayers([layer])
+                m.setLayers([*boundaries, layer])  # top first: outlines over the coloured zones
                 m.setKeepLayerSet(True)
                 m.setCrs(zones.crs())
                 m.zoomToExtent(panel_rects[i] if panel_rects is not None else rect)
@@ -4731,6 +4740,8 @@ class QgisMCPServer(QObject):
             }
             if extents is not None:
                 body["extents_applied"] = True
+            if boundary_paths is not None:
+                body["n_boundaries"] = len(boundaries)
             return body
         finally:
             for tid in transient_ids:
@@ -4738,6 +4749,36 @@ class QgisMCPServer(QObject):
                     project.removeMapLayer(tid)
                 except Exception:
                     pass
+
+    def _boundary_layers(self, boundary_paths, width_mm, color):
+        """Outline-only layers for every panel (TASK-26). They never set the frame.
+
+        Polygons draw their rings with no fill; lines draw as lines. A point
+        layer is refused: boundaries are lines or polygons.
+        """
+        layers = []
+        for index, path in enumerate(boundary_paths or []):
+            layer = QgsVectorLayer(path, f"_boundary_{index}", "ogr")
+            if not layer.isValid():
+                raise Exception(f"BOUNDARY_UNREADABLE: {path}")
+            kind = layer.geometryType()
+            if kind == GEOM_POLYGON:
+                symbol = QgsFillSymbol.createSimple({
+                    "style": "no", "outline_color": color, "outline_width": str(width_mm),
+                    "outline_width_unit": "MM",
+                })
+            elif kind == GEOM_LINE:
+                symbol = QgsLineSymbol.createSimple({
+                    "line_color": color, "line_width": str(width_mm), "line_width_unit": "MM",
+                })
+            else:
+                raise Exception(
+                    f"BOUNDARY_LAYER: {path} is a point layer; boundaries are lines or polygons. "
+                    "Next: pass a line or polygon file in boundary_paths"
+                )
+            layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+            layers.append(layer)
+        return layers
 
     def export_layout(
         self,

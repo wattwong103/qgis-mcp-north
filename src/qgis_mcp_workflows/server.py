@@ -4114,6 +4114,25 @@ def _panel_extent_boxes(panel_extents: list | None, n_panels: int,
     return boxes
 
 
+def _dispatch_panels(params: dict) -> dict:
+    """``compose_panels``, with the plugin's boundary errors turned into typed ones."""
+    import re
+
+    from qgis_mcp_workflows.errors import ExecutorError, LayerNotFoundError
+    from qgis_mcp_workflows.executors import get_executor
+
+    try:
+        return get_executor().dispatch("compose_panels", params, timeout=180)
+    except ExecutorError as err:
+        unreadable = re.search(r"BOUNDARY_UNREADABLE: (.+?)\.?$", err.message.strip())
+        if unreadable:
+            raise LayerNotFoundError(unreadable.group(1)) from err
+        if "BOUNDARY_LAYER:" in err.message:
+            detail = err.message.split("BOUNDARY_LAYER:", 1)[1].split("Next:", 1)[0].strip()
+            raise InvalidArgumentError(detail, next_step="pass a line or polygon file in boundary_paths") from err
+        raise
+
+
 def _refuse_log_groups_without_positive_values(columns: list[dict[str, float]], log_dropped: list[int],
                                                rows: int, cols: int, share: str) -> None:
     """A log scale needs a positive value: refuse a group whose values were all 0 or below.
@@ -4191,8 +4210,11 @@ def qgis_compose_panels(
     label_size_pt: Annotated[float, Field(description="Row label and colour-bar label size in points.", gt=0.0, le=72.0)] = 9.0,
     tick_size_pt: Annotated[float, Field(description="Tick label size in points.", gt=0.0, le=72.0)] = 7.0,
     outline_width_mm: Annotated[float, Field(description="Zone outline width in mm (QGIS draws 0 as a one-pixel hairline).", ge=0.0, le=5.0)] = 0.05,
-    outline_color: Annotated[str, Field(description="Zone outline colour, e.g. '#cccccc'.")] = "#cccccc",
+    outline_color: Annotated[str, Field(description="Zone outline colour, e.g. '#cccccc'; 'transparent' draws cells without borders.")] = "#cccccc",
     dpi: Annotated[int, Field(description="Export DPI for PNG.", ge=72, le=600)] = 300,
+    boundary_paths: Annotated[list[str] | None, Field(description="Line or polygon files drawn as thin outlines over every panel (e.g. assets/zones_tokyo23.gpkg for ward boundaries). They do not change the frame.")] = None,
+    boundary_width_mm: Annotated[float, Field(description="Boundary outline width in mm.", ge=0.0, le=5.0)] = 0.25,
+    boundary_color: Annotated[str, Field(description="Boundary outline colour.")] = "#333333",
 ) -> PanelsResult:
     """Compose a grid of map panels on linked colour scales, with colour bars. Figure tool.
 
@@ -4216,7 +4238,6 @@ def qgis_compose_panels(
     Chains into: ``qgis_figures_to_pptx``.
     """
     from qgis_mcp_workflows.errors import PluginOutdatedError
-    from qgis_mcp_workflows.executors import get_executor
     from qgis_mcp_workflows.panels import (
         group_scales,
         log_ticks,
@@ -4257,6 +4278,9 @@ def qgis_compose_panels(
     abs_csv = user_abs(value_csv)
     _require_file("value_csv", abs_csv)
     abs_zones = user_abs(zones_path)
+    abs_boundaries = None if boundary_paths is None else [user_abs(p) for p in boundary_paths]
+    for path in abs_boundaries or []:
+        _require_file("boundary_paths", path)
     columns, csv_keys = _read_panel_columns(abs_csv, join_field, value_fields, diffs)
     columns, off_layer = _drop_keys_off_the_layer(columns, csv_keys, _layer_join_keys(abs_zones, join_field),
                                                   join_field)
@@ -4310,8 +4334,13 @@ def qgis_compose_panels(
     }
     if boxes is not None:
         params["extents"] = boxes
-    result = get_executor().dispatch("compose_panels", params, timeout=180)
+    if abs_boundaries is not None:
+        params.update(boundary_paths=abs_boundaries, boundary_width_mm=boundary_width_mm,
+                      boundary_color=boundary_color)
+    result = _dispatch_panels(params)
     if boxes is not None and "extents_applied" not in result:
+        raise PluginOutdatedError(_executor_transport_name())
+    if abs_boundaries is not None and "n_boundaries" not in result:
         raise PluginOutdatedError(_executor_transport_name())
     return PanelsResult(
         output_path=result["output_path"], format=result["format"], n_layers=result["n_layers"],
