@@ -31,6 +31,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   single quotes or forward slashes for Windows paths.
 - Tests pass on Windows: OS-neutral path assertions, and recipe tests write
   `recipe_dir` as a TOML literal string.
+- The tracked `.mcp.json` no longer runs `uv run --isolated` (TASK-28). Each
+  launch built a throwaway environment in uv's cache, and a client that kills
+  the server never let uv delete it. On Windows the leaked environments pushed
+  a cached file to NTFS's 1024-hard-link limit, and every launch then failed
+  inside uv, shown only as "Connection closed". The server now runs with
+  `uv run --frozen` and the pipeline extras on the machine's own `.venv`,
+  which is Dropbox-ignored. Startup on win went from 18.9 s to 7.9 s.
 
 ## v1.27.0 — 2026-12-06 — JIS mesh cells, log-scale projected panels
 

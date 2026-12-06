@@ -357,17 +357,19 @@ def test_tracked_mcp_json_never_gets_a_machine_path(install_mod, monkeypatch):
     assert "env" not in install_mod._server_entry("cursor", remote=False, pass_env=False)
 
 
-def test_tracked_mcp_json_runs_isolated_with_pipeline_extras(install_mod):
-    # TASK-25. The repo (and its .venv) is Dropbox-synced across machines. A plain
-    # `uv run` from a Claude session on one PC re-syncs the .venv another PC built,
-    # and the rebuilt venv syncs back over it. --isolated never touches .venv;
-    # --frozen keeps uv.lock as is; the extras match what setup_venv() installs,
-    # so no tool loses its optional dependency.
+def test_tracked_mcp_json_runs_the_machine_local_venv_with_pipeline_extras(install_mod):
+    # TASK-28. --isolated (TASK-25) built a throwaway env in uv's cache per launch,
+    # hard-linked from the cache. An MCP client kills the server, so uv never
+    # deleted it: 862 leaked envs pushed one cached file to NTFS's 1024-link cap,
+    # and every launch then died in uv as "Connection closed". .venv is now
+    # Dropbox-ignored, one per machine, so plain `uv run` reuses it. --frozen
+    # keeps uv.lock as is; the extras match what setup_venv() installs, so no
+    # tool loses its optional dependency.
     entry = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["qgis-workflows"]
     args = entry["args"]
     assert entry["command"] == "uv"
     assert args[0] == "run"
-    assert "--isolated" in args
+    assert "--isolated" not in args
     assert "--frozen" in args
     assert "--no-sync" not in args
     for extra in install_mod.PIPELINE_EXTRAS:
