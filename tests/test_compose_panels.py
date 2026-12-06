@@ -504,3 +504,33 @@ def test_an_invalid_map_crs_keeps_its_hint(fake_executor, csv_path, tmp_path):
     fake_executor.responses["compose_panels"] = invalid
     with pytest.raises(InvalidArgumentError, match=r"EPSG:99999.*EPSG:6677.*Next:"):
         _call(csv_path, tmp_path, map_crs="EPSG:99999")
+
+
+def test_log_counts_non_finite_values_as_dropped(fake_executor, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    csv = _log_csv(tmp_path, [("13101", "0.1", "1.0"), ("13102", "inf", "10.0")])
+    result = _call(csv, tmp_path, value_fields=["a", "b"], rows=1, cols=2, scale="log")
+    assert result.log_dropped == [1, 0]
+
+
+@pytest.mark.parametrize(("given", "sent"), [("6677", "EPSG:6677"), ("epsg:6677", "EPSG:6677"),
+                                             ("ESRI:54030", "ESRI:54030")])
+def test_map_crs_accepts_authority_codes(fake_executor, csv_path, tmp_path, given, sent):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "map_crs": p["map_crs"]}
+    _call(csv_path, tmp_path, map_crs=given)
+    assert fake_executor.calls[-1][1]["map_crs"] == sent
+
+
+@pytest.mark.parametrize("given", ["+proj=longlat +nadgrids=https://example.org/g.tif", "EPSG:6677 +x",
+                                   "C:/grids/x.gsb", "PROJCS[\"x\"]", "EPSG:"])
+def test_map_crs_refuses_anything_but_an_authority_code(fake_executor, csv_path, tmp_path, given):
+    with pytest.raises(InvalidArgumentError, match=r"map_crs.*EPSG:6677.*Next:"):
+        _call(csv_path, tmp_path, map_crs=given)
+    assert _rendered(fake_executor) == []
+
+
+def test_too_many_boundary_files_are_refused(fake_executor, csv_path, tmp_path):
+    files = [_boundary_file(tmp_path, f"b{i}.gpkg") for i in range(9)]
+    with pytest.raises(InvalidArgumentError, match=r"boundary_paths.*8.*Next:"):
+        _call(csv_path, tmp_path, boundary_paths=files)
+    assert _rendered(fake_executor) == []

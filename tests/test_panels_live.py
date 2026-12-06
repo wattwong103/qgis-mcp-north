@@ -506,3 +506,49 @@ def test_panel_extents_are_transformed_under_map_crs(headless, zones, tmp_path):
                    [_group()], cols=2, extent=None, extents=[A_BBOX, b_bbox], map_crs="EPSG:6677")
     fill = _expected(headless, "Reds", 1.0)
     assert [_centre(headless, out, box) for box in res["panel_boxes_mm"]] == [fill, fill]
+
+
+def test_the_plugin_refuses_a_proj_string_map_crs(headless, zones, tmp_path):
+    with pytest.raises(ExecutorError, match=r"MAP_CRS.*Next:"):
+        _compose(headless, zones, tmp_path / "proj.png", [{"values": {"A": 1.0}, "group": 0}], [_group()],
+                 map_crs="+proj=longlat +datum=WGS84")
+
+
+SEAMS = r'''
+from qgis.PyQt.QtGui import QColor, QImage
+img = QImage(PNG)
+want = QColor(FILL)
+x0 = int((BOX[0] + BOX[2] * 0.3) / 25.4 * PDPI)
+x1 = int((BOX[0] + BOX[2] * 0.7) / 25.4 * PDPI)
+y0 = int((BOX[1] + BOX[3] * 0.3) / 25.4 * PDPI)
+y1 = int((BOX[1] + BOX[3] * 0.7) / 25.4 * PDPI)
+worst = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        c = img.pixelColor(x, y)
+        worst = max(worst, abs(c.red() - want.red()), abs(c.green() - want.green()), abs(c.blue() - want.blue()))
+result = worst
+'''
+
+
+def test_transparent_outline_hides_seams_between_adjacent_cells(headless, tmp_path):
+    # Probe 2026-12-06: an 8 x 8 block of same-colour 500 m cells drawn in EPSG:6677 at 300 dpi showed
+    # white antialiasing seams (worst channel error 71 of 255) when unstroked; 3 with the fix.
+    from qgis_mcp_workflows.jismesh import cell_bounds
+
+    codes = [f"533946{r}{w}{q}" for r in range(4) for w in range(4) for q in "1234"]
+    features = []
+    for i, code in enumerate(codes):
+        x0, y0, x1, y1 = cell_bounds(code)
+        features.append({"type": "Feature", "properties": {"zone_id": f"c{i}"},
+                         "geometry": {"type": "Polygon",
+                                      "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]}})
+    zones = tmp_path / "block.geojson"
+    zones.write_text(json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf-8")
+    out = tmp_path / "block.png"
+    res = _compose(headless, str(zones), out, [{"values": {f"c{i}": 1.0 for i in range(len(codes))}, "group": 0}],
+                   [_group()], extent=None, outline_color="transparent", dpi=300, width_mm=60.0, height_mm=40.0,
+                   map_crs="EPSG:6677")
+    fill = _expected(headless, "Reds", 1.0)
+    worst = _run(headless, SEAMS, PNG=str(out), BOX=res["panel_boxes_mm"][0], PDPI=300, FILL=fill)
+    assert worst <= 5

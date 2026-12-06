@@ -18,6 +18,7 @@ import decimal
 import logging
 import math
 import os
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 from typing import Annotated, Any, Literal
@@ -1647,6 +1648,9 @@ def qgis_make_grid(
     )
 
 
+_RESERVED_MESH_FIELDS = frozenset({"level", "fid"})  # the written file's own fields (GeoPackage key: fid)
+
+
 def _read_mesh_column(csv_path: str, mesh_field: str) -> list[str | None]:
     """The ``mesh_field`` cells of ``csv_path`` as text, BOM-tolerant (``utf-8-sig``)."""
     import csv as _csv
@@ -1733,6 +1737,12 @@ def qgis_mesh_cells(
 
     abs_out = _geometry_output("qgis_mesh_cells", output_path)
     _refuse_l3_mesh_asset(abs_out, "qgis_mesh_cells")
+    if not mesh_field.strip() or mesh_field.strip().lower() in _RESERVED_MESH_FIELDS:
+        raise InvalidArgumentError(
+            f"mesh_field {mesh_field!r} cannot name the key field: it is blank, or the written file already "
+            "has a field of that name ('level', or the GeoPackage key 'fid').",
+            next_step="rename the code column in the CSV (e.g. 'mesh') and pass that as mesh_field, then retry",
+        )
     abs_csv = user_abs(value_csv)
     _require_file("value_csv", abs_csv)
     checked = _checked_mesh_codes(_read_mesh_column(abs_csv, mesh_field), mesh_field)
@@ -3973,13 +3983,16 @@ def _refuse_bad_panel_arguments(*, value_fields: list[str], rows: int, cols: int
 
 
 def _read_panel_columns(csv_path: str, join_field: str, value_fields: list[str],
-                        diffs: list) -> tuple[list[dict[str, float]], set[str]]:
-    """One ``{key: value}`` dict per panel, and every key in the CSV.
+                        diffs: list) -> tuple[list[dict[str, float]], set[str], list[set[str]]]:
+    """One ``{key: value}`` dict per panel, every key in the CSV, and per panel the
+    keys whose cell held a non-finite number (``inf``, ``nan``).
 
     Blank, non-numeric and non-finite cells are left out of the dicts; their rows'
-    keys stay in the key set. A key on two rows is refused: keeping either row
-    would draw a map the CSV does not say. ``diffs`` are ``name = left - right``
-    columns joined in after the CSV is read; their operands are CSV columns.
+    keys stay in the key set. Non-finite numbers are also returned per panel, so
+    a log scale can report them as dropped (blank and text cells are not). A key
+    on two rows is refused: keeping either row would draw a map the CSV does not
+    say. ``diffs`` are ``name = left - right`` columns joined in after the CSV is
+    read; their operands are CSV columns.
     """
     import csv as _csv
 
@@ -3992,6 +4005,7 @@ def _read_panel_columns(csv_path: str, join_field: str, value_fields: list[str],
         if field not in diff_names and field not in csv_fields:
             csv_fields.append(field)
     columns: list[dict[str, float]] = [{} for _ in csv_fields]
+    non_finite: list[set[str]] = [set() for _ in csv_fields]
     seen: set[str] = set()
     repeated: list[str] = []
     n_skipped = 0
@@ -4021,14 +4035,16 @@ def _read_panel_columns(csv_path: str, join_field: str, value_fields: list[str],
                 if key in seen:
                     repeated.append(key)
                 seen.add(key)
-                for values, field in zip(columns, csv_fields, strict=True):
+                for values, odd, field in zip(columns, non_finite, csv_fields, strict=True):
                     try:
                         value = float(row[field])
                     except (TypeError, ValueError):
-                        value = math.nan
+                        n_skipped += 1
+                        continue
                     if math.isfinite(value):
                         values[key] = value
                     else:
+                        odd.add(key)
                         n_skipped += 1
     except UnicodeDecodeError as err:
         raise InvalidArgumentError(
@@ -4045,9 +4061,11 @@ def _read_panel_columns(csv_path: str, join_field: str, value_fields: list[str],
         logger.warning("compose_panels: left out %d blank, non-numeric or non-finite cells of %s",
                        n_skipped, csv_path)
     by_name = dict(zip(csv_fields, columns, strict=True))
+    odd_by_name = dict(zip(csv_fields, non_finite, strict=True))
     for diff in diffs:
         by_name[diff.name] = subtract_columns(by_name[diff.left], by_name[diff.right])
-    return [by_name[field] for field in value_fields], seen
+    return ([by_name[field] for field in value_fields], seen,
+            [odd_by_name.get(field, set()) for field in value_fields])
 
 
 _UNMATCHED_SAMPLE = 5  # CSV keys named in an error or a result
@@ -4140,19 +4158,49 @@ def _dispatch_panels(params: dict) -> dict:
         raise
 
 
+_MAP_CRS_CODE = re.compile(r"(EPSG|ESRI):(\d{1,7})", re.IGNORECASE)
+MAX_BOUNDARY_FILES = 8
+
+
 def _normalized_map_crs(map_crs: str | int | None) -> str | None:
-    """``map_crs`` as the text the plugin reads: an int is an EPSG code; blank is refused."""
+    """``map_crs`` as an authority code (``EPSG:6677``), or None when unset.
+
+    Only ``EPSG:n`` / ``ESRI:n`` or a bare EPSG number are accepted: a PROJ string,
+    WKT or path could make PROJ read a grid file or fetch a URL, which a figure
+    tool has no reason to do.
+    """
     if map_crs is None:
         return None
-    if isinstance(map_crs, int) and not isinstance(map_crs, bool) and map_crs > 0:
+    if isinstance(map_crs, int) and not isinstance(map_crs, bool) and 0 < map_crs < 10_000_000:
         return f"EPSG:{map_crs}"
     text = map_crs.strip() if isinstance(map_crs, str) else ""
-    if not text:
+    if text.isascii() and text.isdigit() and len(text) <= 7:
+        return f"EPSG:{text}"
+    match = _MAP_CRS_CODE.fullmatch(text)
+    if match is None:
+        shown = repr(map_crs)[:60]
         raise InvalidArgumentError(
-            f"map_crs {map_crs!r} is not a CRS.",
-            next_step="pass an EPSG code such as 'EPSG:6677', or leave map_crs unset",
+            f"map_crs {shown} must be an authority code such as EPSG:6677 (JGD2011 / Japan Plane "
+            "Rectangular IX); PROJ strings, WKT and file paths are refused.",
+            next_step="pass an EPSG or ESRI code, or leave map_crs unset to draw in the zones' CRS",
         )
-    return text
+    return f"{match.group(1).upper()}:{match.group(2)}"
+
+
+def _boundary_files(boundary_paths: list[str] | None) -> list[str] | None:
+    """Absolute boundary files that exist, at most ``MAX_BOUNDARY_FILES``; None when unset."""
+    if boundary_paths is None:
+        return None
+    if len(boundary_paths) > MAX_BOUNDARY_FILES:
+        raise InvalidArgumentError(
+            f"boundary_paths lists {len(boundary_paths)} files; at most {MAX_BOUNDARY_FILES} are drawn "
+            "(each is drawn in every panel).",
+            next_step="merge the outlines into fewer files (e.g. with qgis_dissolve), then retry",
+        )
+    files = [user_abs(path) for path in boundary_paths]
+    for path in files:
+        _require_file("boundary_paths", path)
+    return files
 
 
 def _refuse_log_groups_without_positive_values(columns: list[dict[str, float]], log_dropped: list[int],
@@ -4232,12 +4280,12 @@ def qgis_compose_panels(
     label_size_pt: Annotated[float, Field(description="Row label and colour-bar label size in points.", gt=0.0, le=72.0)] = 9.0,
     tick_size_pt: Annotated[float, Field(description="Tick label size in points.", gt=0.0, le=72.0)] = 7.0,
     outline_width_mm: Annotated[float, Field(description="Zone outline width in mm (QGIS draws 0 as a one-pixel hairline).", ge=0.0, le=5.0)] = 0.05,
-    outline_color: Annotated[str, Field(description="Zone outline colour, e.g. '#cccccc'; 'transparent' draws cells without borders.")] = "#cccccc",
+    outline_color: Annotated[str, Field(description="Zone outline colour, e.g. '#cccccc'. 'transparent' draws borderless cells: each cell gets a stroke of at least 0.1 mm in its own colour, so neighbours show no antialiasing seam.")] = "#cccccc",
     dpi: Annotated[int, Field(description="Export DPI for PNG.", ge=72, le=600)] = 300,
-    boundary_paths: Annotated[list[str] | None, Field(description="Line or polygon files drawn as thin outlines over every panel (e.g. assets/zones_tokyo23.gpkg for ward boundaries). They do not change the frame.")] = None,
+    boundary_paths: Annotated[list[str] | None, Field(description="Line or polygon files drawn as thin outlines over every panel (e.g. assets/zones_tokyo23.gpkg for ward boundaries), at most 8. They do not change the frame.")] = None,
     boundary_width_mm: Annotated[float, Field(description="Boundary outline width in mm.", ge=0.0, le=5.0)] = 0.25,
     boundary_color: Annotated[str, Field(description="Boundary outline colour.")] = "#333333",
-    map_crs: Annotated[str | int | None, Field(description="Draw every panel in this CRS, e.g. 'EPSG:6677' (JGD2011 / Japan Plane Rectangular IX, Tokyo), so cells and wards keep their ground shape; a bare integer is an EPSG code. Default: the zones' CRS (degrees draw about 23% too wide at Tokyo). extent and panel_extents stay in the zones' CRS.")] = None,
+    map_crs: Annotated[str | int | None, Field(description="Draw every panel in this CRS, e.g. 'EPSG:6677' (JGD2011 / Japan Plane Rectangular IX, Tokyo), so cells and wards keep their ground shape. Only EPSG:n or ESRI:n, or a bare EPSG number; PROJ strings, WKT and paths are refused. Default: the zones' CRS (degrees draw about 23% too wide at Tokyo). extent and panel_extents stay in the zones' CRS.")] = None,
 ) -> PanelsResult:
     """Compose a grid of map panels on linked colour scales, with colour bars. Figure tool.
 
@@ -4302,12 +4350,10 @@ def qgis_compose_panels(
     abs_csv = user_abs(value_csv)
     _require_file("value_csv", abs_csv)
     abs_zones = user_abs(zones_path)
-    abs_boundaries = None if boundary_paths is None else [user_abs(p) for p in boundary_paths]
-    for path in abs_boundaries or []:
-        _require_file("boundary_paths", path)
-    columns, csv_keys = _read_panel_columns(abs_csv, join_field, value_fields, diffs)
-    columns, off_layer = _drop_keys_off_the_layer(columns, csv_keys, _layer_join_keys(abs_zones, join_field),
-                                                  join_field)
+    abs_boundaries = _boundary_files(boundary_paths)
+    columns, csv_keys, non_finite = _read_panel_columns(abs_csv, join_field, value_fields, diffs)
+    layer_keys = _layer_join_keys(abs_zones, join_field)
+    columns, off_layer = _drop_keys_off_the_layer(columns, csv_keys, layer_keys, join_field)
     if not any(columns):
         raise InvalidArgumentError(
             f"value_csv has no number for any zone on the layer in {value_fields}: those cells are blank or text.",
@@ -4317,7 +4363,8 @@ def qgis_compose_panels(
     if scale == "log":
         split = [split_positive(column) for column in columns]
         columns = [kept for kept, _ in split]
-        log_dropped = [n for _, n in split]
+        # Non-finite cells (inf, nan) never reach the columns; count those on the layer as dropped too.
+        log_dropped = [n + len(odd & layer_keys) for (_, n), odd in zip(split, non_finite, strict=True)]
         _refuse_log_groups_without_positive_values(columns, log_dropped, rows, cols, share_scale)
     scales = group_scales([list(c.values()) for c in columns], rows, cols, share_scale, vmin, cap_percentile,
                           scale=scale)

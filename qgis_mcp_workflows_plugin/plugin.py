@@ -134,6 +134,7 @@ from .compat import (
     MSG_WARNING,
     PROCESSING_OPTIONAL,
     PROP_FILL_COLOR,
+    PROP_STROKE_COLOR,
     RASTER_STATS_ALL,
     RENDER_MM,
     RENDER_PIXELS,
@@ -4392,6 +4393,7 @@ class QgisMCPServer(QObject):
 
     _PANEL_NODATA = "#e0e0e0"
     _PANEL_MIN_MM = 10.0  # smallest panel side worth drawing; below it the layout overlaps
+    _BORDERLESS_MIN_MM = 0.1  # self-coloured stroke under outline_color="transparent": hides fill seams
     _PT_MM = 0.3528  # one typographic point in millimetres
 
     def _panel_layer(self, zones, features, keys, values, ramp, scale, join_field,
@@ -4418,11 +4420,20 @@ class QgisMCPServer(QObject):
             new.append(f)
         mem.dataProvider().addFeatures(new)
         mem.updateExtents()
+        borderless = str(outline_color).strip().lower() in ("transparent", "none")
+        # 0.1 mm is the narrowest self-coloured stroke that left no visible seam on
+        # projected 500 m cells at 300 dpi (probe 2026-12-06: worst channel error 3 of 255).
+        width = max(float(outline_width_mm), self._BORDERLESS_MIN_MM) if borderless else outline_width_mm
         symbol = QgsFillSymbol.createSimple({
-            "color": "#000000", "outline_color": outline_color,
-            "outline_width": str(outline_width_mm), "outline_width_unit": "MM",
+            "color": "#000000", "outline_color": "#000000" if borderless else outline_color,
+            "outline_width": str(width), "outline_width_unit": "MM",
         })
-        symbol.symbolLayer(0).setDataDefinedProperty(PROP_FILL_COLOR, QgsProperty.fromField("_color"))
+        layer = symbol.symbolLayer(0)
+        layer.setDataDefinedProperty(PROP_FILL_COLOR, QgsProperty.fromField("_color"))
+        if borderless:
+            # A stroke in each cell's own colour covers the antialiasing seam two
+            # unstroked neighbours leave on their shared edge (TASK-26).
+            layer.setDataDefinedProperty(PROP_STROKE_COLOR, QgsProperty.fromField("_color"))
         mem.setRenderer(QgsSingleSymbolRenderer(symbol))
         return mem
 
@@ -4763,19 +4774,20 @@ class QgisMCPServer(QObject):
                     pass
 
     def _panel_map_crs(self, text):
-        """The CRS ``map_crs`` names (TASK-26), or a MAP_CRS error with a hint."""
-        crs = QgsCoordinateReferenceSystem(str(text))
+        """The CRS ``map_crs`` names (TASK-26), or a MAP_CRS error with a hint.
+
+        Only ``EPSG:n`` / ``ESRI:n`` are read: a PROJ string, WKT or path could
+        make PROJ read a grid file or fetch a URL. The server checks this first.
+        """
+        import re
+
+        code = str(text).strip()
+        if re.fullmatch(r"(?i)(EPSG|ESRI):\d{1,7}", code) is None:
+            raise Exception(f"MAP_CRS: {code[:60]!r} is not an authority code. "
+                            "Next: pass an EPSG code such as EPSG:6677")
+        crs = QgsCoordinateReferenceSystem(code.upper())
         if not crs.isValid():
-            factory = getattr(QgsCoordinateReferenceSystem, "fromUserInput", None)
-            if callable(factory):
-                try:
-                    made = factory(str(text))
-                except Exception:
-                    made = None
-                if made is not None and made.isValid():
-                    crs = made
-        if not crs.isValid():
-            raise Exception(f"MAP_CRS: {text} is not a valid CRS. Next: pass an EPSG code such as EPSG:6677")
+            raise Exception(f"MAP_CRS: {code} is not a valid CRS. Next: pass an EPSG code such as EPSG:6677")
         return crs
 
     def _boundary_layers(self, boundary_paths, width_mm, color):

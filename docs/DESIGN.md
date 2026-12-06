@@ -917,7 +917,7 @@ sim-vs-GPS 500 m figure. The cells come from `qgis_mesh_cells`.
 - **`boundary_paths`** (with `boundary_width_mm` = 0.25 and `boundary_color` =
   `#333333`) draws line or polygon files as outline-only layers above every
   panel, for example the 23 wards.
-  - They never change the frame.
+  - They never change the frame. At most 8 files.
   - A missing file is refused before drawing, an unreadable layer raises
     `LayerNotFoundError`, and a point layer raises `InvalidArgumentError`.
   - Provenance records each file (`INPUT_LIST_ARGS`).
@@ -927,9 +927,14 @@ sim-vs-GPS 500 m figure. The cells come from `qgis_mesh_cells`.
   instead of 1.5:1.
   - `extent` and `panel_extents` stay in the zones' CRS and are transformed as
     boxes. The default frame is transformed, then padded 2% in the map CRS.
-  - An int is an EPSG code. Unset, panels draw in the zones' CRS as before.
-- **Borderless cells:** `outline_color="transparent"` already draws cells
-  without borders.
+  - Only `EPSG:n` or `ESRI:n` (or a bare EPSG number) is accepted, on both the
+    server and the plugin. A PROJ string, WKT or path could make PROJ read a
+    grid file or fetch a URL. Unset, panels draw in the zones' CRS as before.
+- **Borderless cells:** `outline_color="transparent"` gives each cell a
+  stroke of at least 0.1 mm in its own colour. Unstroked neighbours left white
+  antialiasing seams on projected 500 m cells (worst channel error 71 of 255 at
+  300 dpi); with the stroke the worst error was 3. The stroke grows the drawn
+  area's outer edge by 0.05 mm.
 - **Old plugins:** the plugin echoes `n_boundaries` and `map_crs`, so an older
   plugin that would swallow them raises `PluginOutdatedError`, as
   `panel_extents` already did.

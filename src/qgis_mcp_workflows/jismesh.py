@@ -44,18 +44,18 @@ def cell_bounds(code):
         raise ValueError(f"not a level-3 or level-4 JIS mesh code: {code!r}")
     p, u = int(code[0:2]), int(code[2:4])
     q, v, r, w = int(code[4]), int(code[5]), int(code[6]), int(code[7])
-    lat_minutes = p * 40.0 + q * 5.0 + r * 0.5
-    lon_minutes = v * 7.5 + w * 0.75
+    # Count whole 500 m steps (1/240 deg lat, 1/160 deg lon) and divide once, so a
+    # cell's east or north edge is bit-for-bit its neighbour's west or south edge.
+    lat_steps = p * 160 + q * 20 + r * 2
+    lon_steps = u * 160 + v * 20 + w * 2
+    size = 2
     if level == 4:
         quadrant = int(code[8])
-        if quadrant in (3, 4):
-            lat_minutes += 0.25
-        if quadrant in (2, 4):
-            lon_minutes += 0.375
-    lat_min = lat_minutes / 60.0
-    lon_min = 100.0 + u + lon_minutes / 60.0
-    dlon, dlat = CELL_DEG[level]
-    return (lon_min, lat_min, lon_min + dlon, lat_min + dlat)
+        lat_steps += 1 if quadrant in (3, 4) else 0
+        lon_steps += 1 if quadrant in (2, 4) else 0
+        size = 1
+    return (100.0 + lon_steps / 160.0, lat_steps / 240.0,
+            100.0 + (lon_steps + size) / 160.0, (lat_steps + size) / 240.0)
 
 
 def check_codes(raw):

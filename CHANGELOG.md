@@ -25,15 +25,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     values are all 0 or below.
 - `qgis_compose_panels(boundary_paths=...)`: line or polygon files drawn as
   thin outlines over every panel (`boundary_width_mm`, `boundary_color`), such
-  as the 23 wards. They never change the frame.
+  as the 23 wards, at most 8 files. They never change the frame.
 - `qgis_compose_panels(map_crs=...)`: draw every panel in a chosen CRS. At
   Tokyo, degrees draw cells about 23% too wide. Under `EPSG:6677` a 500 m cell
   keeps its ground shape. `extent` and `panel_extents` stay in the zones' CRS.
+  Only `EPSG:n` or `ESRI:n` (or a bare EPSG number) is accepted, so PROJ never
+  reads a grid file or a URL named in the argument.
 - An older plugin that would ignore `boundary_paths` or `map_crs` raises
   `PluginOutdatedError` instead of drawing the wrong map.
 
 ### Fixed
 
+- `qgis_compose_panels(outline_color="transparent")` left white antialiasing
+  seams between adjacent cells. Each cell now gets a stroke of at least 0.1 mm
+  in its own colour.
 - `uv.lock` named the package 1.25.0 while `pyproject.toml` said 1.26.0; both
   now say 1.27.0.
 

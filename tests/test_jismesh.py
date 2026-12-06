@@ -90,3 +90,22 @@ def test_check_codes_reports_mixed_levels():
     result = check_codes(["53394611", "533946113"])
     assert result["level"] is None
     assert result["levels"] == {3: 1, 4: 1}
+
+
+@pytest.mark.parametrize(("west", "east"), [
+    ("53394600", "53394601"),      # L3 neighbours inside one 10 km cell
+    ("53394609", "53394700"),      # across a 10 km (second-order) boundary
+    ("533946111", "533946112"),    # L4 SW | SE
+    ("533946113", "533946114"),    # L4 NW | NE
+])
+def test_neighbouring_cells_share_exact_east_west_edges(west, east):
+    assert cell_bounds(west)[2] == cell_bounds(east)[0]
+
+
+@pytest.mark.parametrize(("south", "north"), [
+    ("53394600", "53394610"),
+    ("53394690", "53395600"),      # across a 10 km (second-order) boundary
+    ("533946111", "533946113"),
+])
+def test_neighbouring_cells_share_exact_north_south_edges(south, north):
+    assert cell_bounds(south)[3] == cell_bounds(north)[1]

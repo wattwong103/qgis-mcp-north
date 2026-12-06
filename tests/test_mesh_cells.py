@@ -111,3 +111,11 @@ def test_mesh_cells_result_is_a_recorded_file(fake_executor, tmp_path):
     fake_executor.responses["mesh_cells"] = written
     result = qgis_mesh_cells(value_csv=_csv(tmp_path, ["533946113"]), output_path=str(tmp_path / "cells.gpkg"))
     assert provenance.written_files(result) == [provenance.normalise(result.output_path)]
+
+
+@pytest.mark.parametrize("field", ["level", "LEVEL", "fid", "Fid", ""])
+def test_reserved_or_blank_mesh_field_is_refused(fake_executor, tmp_path, field):
+    with pytest.raises(InvalidArgumentError, match=r"mesh_field.*Next:"):
+        qgis_mesh_cells(value_csv=_csv(tmp_path, ["533946113"], header=field or "mesh"),
+                        output_path=str(tmp_path / "cells.gpkg"), mesh_field=field)
+    assert _calls(fake_executor) == []
