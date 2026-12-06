@@ -4814,7 +4814,15 @@ _CONFIG_MAX_BYTES = 1024 * 1024
 
 
 def _short_repr(value: object, limit: int = 60) -> str:
-    """``repr`` cut to ``limit`` characters, for config values echoed into errors."""
+    """``repr`` cut to ``limit`` characters, for config values echoed into errors.
+
+    Tables and arrays are named, not printed: tomllib builds a table thousands
+    of levels deep from a short dotted header, and ``repr`` of it overflows.
+    """
+    if isinstance(value, dict):
+        return "<a table>"
+    if isinstance(value, list):
+        return "<an array>"
     text = repr(value)
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
@@ -5069,7 +5077,12 @@ def resolve_transport(cli: str | None) -> tuple[str, str]:
         return env, "QGIS_MCP_WORKFLOWS_TRANSPORT"
     if env:
         logger.warning("Unknown QGIS_MCP_WORKFLOWS_TRANSPORT=%r; ignoring", env)
-    file_value = str(load_user_config().get("transport", "")).strip().lower()
+    raw = load_user_config().get("transport", "")
+    if not isinstance(raw, str):
+        # main() calls this before the MCP handshake, so a bad value must not raise.
+        logger.warning("ignoring transport=%s in %s", _short_repr(raw), config_path())
+        raw = ""
+    file_value = raw.strip().lower()
     if file_value in _TRANSPORTS:
         return file_value, str(config_path())
     if file_value:
@@ -5077,15 +5090,42 @@ def resolve_transport(cli: str | None) -> tuple[str, str]:
     return "auto", "default"
 
 
+def _file_port(value: object, default: int) -> int:
+    """``port`` from config.toml: an integer or digits; anything else is the default."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
+    logger.warning("ignoring port=%s in %s", _short_repr(value), config_path())
+    return default
+
+
 def resolve_endpoint() -> tuple[str, int]:
-    """Host and port. Env wins over config.toml, which wins over the defaults."""
+    """Host and port. Env wins over config.toml, which wins over the defaults.
+
+    The environment stays strict (a bad ``QGIS_MCP_WORKFLOWS_PORT`` raises).
+    A file value of the wrong type is ignored with a warning, so a bad
+    config.toml cannot stop the server before the MCP handshake (TASK-27).
+    """
     from qgis_mcp_workflows.helpers import DEFAULT_HOST, DEFAULT_PORT
 
     cfg = load_user_config()
-    host = os.environ.get("QGIS_MCP_WORKFLOWS_HOST") or str(cfg.get("host") or DEFAULT_HOST)
+    host = os.environ.get("QGIS_MCP_WORKFLOWS_HOST")
+    if not host:
+        file_host = cfg.get("host")
+        if isinstance(file_host, str) and file_host:
+            host = file_host
+        else:
+            if file_host is not None and file_host != "":
+                logger.warning("ignoring host=%s in %s", _short_repr(file_host), config_path())
+            host = DEFAULT_HOST
     port_raw = os.environ.get("QGIS_MCP_WORKFLOWS_PORT")
     if port_raw is None or port_raw == "":
-        port_raw = cfg.get("port", DEFAULT_PORT)
+        port = _file_port(cfg["port"], DEFAULT_PORT) if "port" in cfg else DEFAULT_PORT
+        return str(host), port
     return str(host), int(port_raw)
 
 

@@ -249,6 +249,58 @@ def test_a_very_deep_table_without_the_key_leaves_eval_on(cfg):
     assert server.allow_python_eval() is True
 
 
+def _deep_header(root: str, depth: int = 3000) -> str:
+    """A 6 KB file whose ``root`` key is a dict ``depth`` levels deep (repr() overflows)."""
+    return "[" + ".".join([root] + ["t"] * depth) + "]\nx = 1\n"
+
+
+def test_a_deeply_nested_eval_value_refuses_without_overflowing(fake_executor, cfg):
+    cfg.write_text(_deep_header("allow_python_eval"), encoding="utf-8")
+    assert server.allow_python_eval() is False
+    with pytest.raises(PythonEvalDisabledError, match="table") as exc:
+        qgis_eval(code="x = 1")
+    assert "not a TOML boolean" in str(exc.value)
+    assert fake_executor.calls == []
+
+
+def test_a_deeply_nested_recipe_dir_is_named_without_overflowing(fake_executor, cfg, tmp_path):
+    cfg.write_text(_deep_header("recipe_dir"), encoding="utf-8")
+    with pytest.raises(InvalidArgumentError, match="table"):
+        qgis_recipe(
+            name="tokyo_jgd2011",
+            layer_path="/tmp/wards.gpkg",
+            output_path=str(tmp_path / "out.gpkg"),
+        )
+    assert fake_executor.calls == []
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        _deep_header("transport"),
+        _deep_header("host"),
+        _deep_header("port"),
+        "port = 'abc'\n",
+        "port = true\n",
+        "host = 5\ntransport = ['plugin']\n",
+    ],
+    ids=["deep-transport", "deep-host", "deep-port", "port-text", "port-bool", "wrong-types"],
+)
+def test_bad_transport_host_or_port_values_fall_back_without_crashing_startup(cfg, toml_text):
+    # main() calls these two before the MCP handshake; a raise here closes the
+    # connection before the client can show any error.
+    cfg.write_text(toml_text, encoding="utf-8")
+    assert server.resolve_transport(None) == ("auto", "default")
+    assert server.resolve_endpoint() == (DEFAULT_HOST, DEFAULT_PORT)
+
+
+def test_good_host_and_port_values_are_still_read(cfg):
+    cfg.write_text("host = '127.0.0.1'\nport = 9999\n", encoding="utf-8")
+    assert server.resolve_endpoint() == ("127.0.0.1", 9999)
+    cfg.write_text("port = '9998'\n", encoding="utf-8")
+    assert server.resolve_endpoint() == (DEFAULT_HOST, 9998)
+
+
 def test_recipe_dir_inside_a_table_is_named(fake_executor, cfg, tmp_path):
     cfg.write_text("[paths]\nrecipe_dir = 'C:/Users/me/recipes'\n", encoding="utf-8")
     with pytest.raises(InvalidArgumentError) as exc:

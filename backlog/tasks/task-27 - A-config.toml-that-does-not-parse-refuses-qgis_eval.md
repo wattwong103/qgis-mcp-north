@@ -51,4 +51,5 @@ as before. A present but non-boolean `allow_python_eval` also refuses eval.
 - [x] #10 Checklist: pytest (only the known WinError 32 failure left), ruff 0.16.5 clean, plugin parses at feature_version (3, 9); security-reviewer and a Codex cross-harness review, CRITICAL/HIGH/MEDIUM fixed
 - [x] #11 (review, Codex HIGH) A directory, dangling link, or link loop at the config path refuses eval; only nothing at the path is "no file". (Codex MEDIUM) `ValueError`/`RecursionError` from `tomllib` and a file over 1 MiB are config problems, not crashes
 - [x] #12 (review, security MEDIUM; North chose 2026-12-06) An env value other than `1`/`0` refuses eval; `allow_python_eval` (or `recipe_dir`) inside a `[table]` refuses eval (or is named in the recipe refusal)
+- [x] #13 (Codex confirmation round, MEDIUM) A deeply nested table under `allow_python_eval` or `recipe_dir` is named, not `repr`'d (no `RecursionError`); a wrong-type `transport`/`host`/`port` in the file (deep table, `port = 'abc'`, `port = true`) falls back with a warning instead of raising out of `main()`
 <!-- AC:END -->

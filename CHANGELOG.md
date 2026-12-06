@@ -23,7 +23,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A UTF-16 `config.toml` no longer raises out of the config readers; a UTF-8
-  byte-order mark is accepted.
+  byte-order mark is accepted. A `transport`, `host`, or `port` of the wrong
+  type in the file (`port = 'abc'`, a deeply nested table) is ignored with a
+  warning instead of stopping the server at startup.
 - The eval refusal, the user-recipe refusal, and a new `qgis_diagnose`
   `config_file` check name the file, the TOML line and column, and the fix:
   single quotes or forward slashes for Windows paths.
