@@ -77,8 +77,14 @@ def resolve(
     lon_field: object,
     lat_field: object,
     directory: Path | None,
+    directory_off_reason: str | None = None,
 ) -> RecipeCall:
-    """Turn a call into a built-in recipe plus the arguments that recipe takes."""
+    """Turn a call into a built-in recipe plus the arguments that recipe takes.
+
+    ``directory_off_reason`` explains a ``None`` directory that the caller did
+    try to set (a config.toml that does not parse, a non-string value); it
+    replaces the "off until recipe_dir is set" hint.
+    """
     if not isinstance(name, str) or not _NAME.match(name.strip()):
         raise RecipeRejected(
             f"recipe name {name!r} must be one word of letters, digits, and underscores.",
@@ -93,7 +99,7 @@ def resolve(
     if text in BUILTIN_NAMES:
         # A file named after a built-in is never opened.
         return _finish(text, text, "builtin", caller)
-    return _from_file(text, caller, directory)
+    return _from_file(text, caller, directory, directory_off_reason)
 
 
 def _finish(name: str, recipe: str, source: str, provided: dict[str, str | None]) -> RecipeCall:
@@ -124,7 +130,17 @@ def _finish(name: str, recipe: str, source: str, provided: dict[str, str | None]
     )
 
 
-def _from_file(name: str, caller: dict[str, str | None], directory: Path | None) -> RecipeCall:
+def _from_file(
+    name: str,
+    caller: dict[str, str | None],
+    directory: Path | None,
+    off_reason: str | None = None,
+) -> RecipeCall:
+    if directory is None and off_reason:
+        raise RecipeRejected(
+            f"unknown recipe {name!r}. Built-in recipes: {_listed()}. {off_reason}",
+            "pass a built-in name, or fix config.toml as described and retry qgis_recipe",
+        )
     if directory is None:
         raise RecipeRejected(
             f"unknown recipe {name!r}. Built-in recipes: {_listed()}. "

@@ -167,6 +167,8 @@ GUFM recipes: [`docs/gufm-usage.md`](docs/gufm-usage.md). PFLOW (historical): [`
 
 CLI flag `--transport=plugin|headless|auto` overrides the env var, which overrides `~/.config/qgis-mcp-workflows/config.toml` (`transport = "plugin"` or `"headless"`, optional `host` and `port`). The server logs the choice before the first tool call.
 
+`config.toml` is TOML: write a Windows path in single quotes (`recipe_dir = 'C:\Users\me\recipes'`) or with forward slashes. In double quotes the backslashes are escapes and the file does not parse. A file that does not parse refuses `qgis_eval` (it may have held `allow_python_eval = false`) until it is fixed or `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1` is set; `qgis_diagnose` shows the error and its line.
+
 ## Headless mode (cron / unattended renders)
 
 Windows:

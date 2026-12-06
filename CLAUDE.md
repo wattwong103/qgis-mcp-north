@@ -81,7 +81,7 @@ uv tool run ruff check src/ tests/
 | `QGIS_MCP_WORKFLOWS_PROVENANCE` | `1` | `0` disables `<file>.provenance.json` sidecars (read per call) |
 | `QGIS_MCP_WORKFLOWS_PROVENANCE_HASH_MAX_MB` | `256` | Inputs above this get size + mtime instead of sha256 |
 | `DROPBOX_ROOT` | (per machine) | Provenance stores paths under it as `${DROPBOX_ROOT}/…`; `install.py` passes it into GUI client configs |
-| `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL` | `1` | `0` refuses `qgis_eval`. Overrides `allow_python_eval` in `config.toml` (default true). No CLI flag. Does not disable `qgis_recipe` |
+| `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL` | `1` | `0` refuses `qgis_eval`. Overrides `allow_python_eval` in `config.toml` (default true). A `config.toml` that does not parse, or a non-boolean key, refuses eval unless this is `1`. No CLI flag. Does not disable `qgis_recipe` |
 | `QGIS_MCP_WORKFLOWS_RECIPE_DIR` | (off) | User recipe JSON directory. Overrides `recipe_dir` in `config.toml`. Empty, `0`, `off`, or `false` leaves user recipes off |
 
 ## MCP Tools (36 total as of v1.26; 5 grouped tools in compound mode. See `docs/DESIGN.md` §4 for full signatures.)
@@ -89,7 +89,7 @@ uv tool run ruff check src/ tests/
 | Tool | Status | Notes |
 |---|---|---|
 | `qgis_ping` | ✅ v1.7 | Liveness: `{pong, transport}` against plugin or headless |
-| `qgis_diagnose` | ✅ v1.7 | Stack health + plugin/server version match |
+| `qgis_diagnose` | ✅ v1.7 | Stack health + plugin/server version match + `config_file` check (TASK-27) |
 | `qgis_layer_inspect` | ✅ v0.3 | Read-only metadata; loads + removes transiently |
 | `qgis_load_layer` | ✅ v0.3 / v0.4 | `crs=` override (v0.4) wired through `set_layer_crs` with rollback |
 | `qgis_project_load` | ✅ v0.5 | Loads .qgz; returns layers + layouts; stateful (subsequent `export_layout`/`batch_render` reuse the loaded project) |
@@ -135,6 +135,7 @@ uv tool run ruff check src/ tests/
 - **Headless caveats**: handlers that genuinely need `iface` (canvas extent/refresh, layer-tree-view manipulation, message bar) raise loudly from the stub; switch to plugin transport for those. The v0.3 + v0.5 workflow tools shouldn't hit any of them.
 - **macOS**: `HeadlessExecutor` auto-detects `/Applications/QGIS-LTR.app` (then `QGIS.app`, then any `QGIS*.app`; QGIS 4 bundles last, via their `Contents/MacOS/python` wrapper, never the raw `python3.12`) and injects `PROJ_LIB`/`PROJ_DATA`, `GDAL_DATA`, `QGIS_PREFIX_PATH` from the bundle via `_bundle_env()` (QGIS 4 data lives under `Resources/qgis/` and its prefix is the `.app` itself). The runner picks the `QGIS3` or `QGIS4` profile by `Qgis.versionInt()`. The plugin must also run under QGIS 4's PyQt6: scoped enums only (`QPainter.RenderHint.X`, `Qt.AlignmentFlag.X`), and QGIS enums that moved into `Qgis` come from `compat.py` (`LAYOUT_MM`, `RENDER_PIXELS`, `GEOM_POLYGON`, …). The tripwire in `tests/test_macos_support.py` enforces this for unit enums only (`QgsUnitTypes.X`, `Qgis.LayoutUnit`, `Qgis.RenderUnit`). Two silent-corruption traps this avoids: without PROJ/GDAL paths every CRS is invalid; without Qt's org/app name set (`headless_runner.py`) the profile resolves wrong, `QgsStyle.defaultStyle()` has zero color ramps, and graduated renders collapse to one flat colour. **`qgis_mcp_workflows_plugin/` must stay Python 3.9-compatible** — QGIS-LTR on macOS bundles 3.9, while the MCP server runs 3.12.
 - **`auto`** (`AutoExecutor` in `server.py`) uses the plugin when port 9877 is open. If QGIS Desktop is running and Run MCP was not clicked, tools raise `PluginNotStartedError` and do not draw in headless. If Desktop is not running, auto uses headless; if that launcher is missing too, tools raise `TransportUnavailableError` and each call re-probes the port. Explicit `--transport=headless` still exits at startup. Precedence: `--transport`, then `QGIS_MCP_WORKFLOWS_TRANSPORT`, then `~/.config/qgis-mcp-workflows/config.toml`. Drawn results include `transport`.
+- **`config.toml` is TOML, so quote Windows paths with single quotes** (`recipe_dir = 'C:\Users\me\recipes'`) or use forward slashes (`"C:/Users/me/recipes"`). In double quotes `\U` starts a unicode escape and the file does not parse. A file that exists but cannot be read, is not UTF-8, or does not parse falls back to defaults for transport, host, port, and `recipe_dir`, but **fails closed for `allow_python_eval`**: `qgis_eval` is refused unless `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1`, and so is a non-boolean `allow_python_eval`. The refusals and `qgis_diagnose` (`config_file` check) name the file, the TOML line and column, and this hint. Readers: `_read_user_config` (three outcomes: missing, parsed, problem), `load_user_config` (defaults only), `python_eval_refusal` (the gate). Tests in `tests/test_user_config.py` write backslashes with `chr(92)`; a test that writes a path into TOML uses a literal string (TASK-27).
 - **Subprocess lifecycle**: `HeadlessExecutor` lazy-spawns on first dispatch, holds the process open across the MCP session, sends `{"type": "shutdown"}` on `__del__`. `initQgis` costs ~1-2s per spawn — never restart it per call.
 
 ## Version Management

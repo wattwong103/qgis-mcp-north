@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,16 @@ def isolated_recipe_config(monkeypatch, tmp_path):
     return cfg
 
 
+def _write_recipe_dir(cfg: Path, directory: Path) -> None:
+    """``recipe_dir`` as a TOML literal string, so Windows backslashes stay literal.
+
+    In a double-quoted TOML string ``C:\\Users`` starts a ``\\U`` unicode escape
+    and the whole file fails to parse.
+    """
+    assert "'" not in str(directory), "a TOML literal string cannot hold a single quote"
+    cfg.write_text(f"recipe_dir = '{directory}'\n", encoding="utf-8")
+
+
 def _ok(tmp_path, **extra):
     body = {
         "output_path": str(tmp_path / "out.gpkg"),
@@ -64,7 +75,8 @@ def test_reproject_dispatches_only_its_arguments(fake_executor, tmp_path, isolat
     cmd, params = fake_executor.calls[0]
     assert cmd == "run_recipe"
     assert params["recipe"] == "reproject"
-    assert params["layer_path"].startswith("/") and "~" not in params["layer_path"]
+    assert os.path.isabs(params["layer_path"]) and "~" not in params["layer_path"]
+    assert Path(params["layer_path"]).parts[-2:] == ("data", "wards.gpkg")
     assert params["output_path"].endswith("out.gpkg")
     assert params["crs"] == "EPSG:6677"
     assert "lon_field" not in params and "lat_field" not in params
@@ -169,7 +181,7 @@ def test_a_builtin_file_cannot_replace_the_builtin(fake_executor, tmp_path, isol
         json.dumps({"recipe": "centroids", "code": "import os"}),
         encoding="utf-8",
     )
-    isolated_recipe_config.write_text(f'recipe_dir = "{directory}"\n', encoding="utf-8")
+    _write_recipe_dir(isolated_recipe_config, directory)
     fake_executor.responses["run_recipe"] = _ok(tmp_path)
     result = qgis_recipe(
         name="reproject",
@@ -202,7 +214,7 @@ def test_user_recipe_pins_a_builtin_and_the_call_overrides_it(
         json.dumps({"recipe": "reproject", "crs": "EPSG:6677"}),
         encoding="utf-8",
     )
-    isolated_recipe_config.write_text(f'recipe_dir = "{directory}"\n', encoding="utf-8")
+    _write_recipe_dir(isolated_recipe_config, directory)
     fake_executor.responses["run_recipe"] = _ok(tmp_path)
     result = qgis_recipe(
         name="tokyo_jgd2011",
@@ -229,7 +241,7 @@ def test_user_recipe_pins_a_builtin_and_the_call_overrides_it(
 def test_user_recipe_refuses_python_and_paths(fake_executor, tmp_path, isolated_recipe_config):
     directory = tmp_path / "recipes"
     directory.mkdir()
-    isolated_recipe_config.write_text(f'recipe_dir = "{directory}"\n', encoding="utf-8")
+    _write_recipe_dir(isolated_recipe_config, directory)
     out = str(tmp_path / "out.gpkg")
     (directory / "with_code.json").write_text(
         json.dumps({"recipe": "centroids", "code": "import os\nprint(1)"}),
@@ -258,7 +270,7 @@ def test_env_overrides_the_recipe_directory(fake_executor, tmp_path, isolated_re
     env_dir.mkdir()
     (file_dir / "from_file.json").write_text(json.dumps({"recipe": "centroids"}), encoding="utf-8")
     (env_dir / "from_env.json").write_text(json.dumps({"recipe": "explode"}), encoding="utf-8")
-    isolated_recipe_config.write_text(f'recipe_dir = "{file_dir}"\n', encoding="utf-8")
+    _write_recipe_dir(isolated_recipe_config, file_dir)
     monkeypatch.setenv("QGIS_MCP_WORKFLOWS_RECIPE_DIR", str(env_dir))
     fake_executor.responses["run_recipe"] = _ok(tmp_path, recipe="explode")
     result = qgis_recipe(

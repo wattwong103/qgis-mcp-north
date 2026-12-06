@@ -901,6 +901,10 @@ def qgis_diagnose() -> DiagnoseResult:
 
     raw = get_executor().dispatch("diagnose", {})
     enriched = enrich_diagnose(raw if isinstance(raw, dict) else {"status": "error", "checks": []})
+    config_check = _config_file_check()
+    enriched["checks"].append(config_check)
+    if config_check["status"] != "ok" and enriched.get("status") == "healthy":
+        enriched["status"] = "degraded"
     return DiagnoseResult(
         status=enriched.get("status", "error"),
         transport=_executor_transport_name(),
@@ -4632,13 +4636,15 @@ def qgis_recipe(
             f"output_path {output_path!r} must end in .gpkg or .geojson.",
             next_step="pass a .gpkg or .geojson output_path, then retry qgis_recipe",
         )
+    directory, directory_off_reason = recipe_directory()
     try:
         call = resolve(
             name,
             crs=crs,
             lon_field=lon_field,
             lat_field=lat_field,
-            directory=recipe_directory(),
+            directory=directory,
+            directory_off_reason=directory_off_reason,
         )
     except RecipeRejected as err:
         raise InvalidArgumentError(str(err), next_step=err.next_step) from err
@@ -4703,7 +4709,9 @@ def qgis_eval(
     ``allow_python_eval`` in ``~/.config/qgis-mcp-workflows/config.toml``
     defaults to true, so this tool stays available. Set the key false, or
     set ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=0``, to refuse it. The
-    environment wins over the file. There is no CLI flag.
+    environment wins over the file. There is no CLI flag. A config.toml that
+    cannot be read or parsed, or a key that is not a TOML boolean, also
+    refuses it; the error names the file and the fix.
 
     In plugin transport, executes inside the running QGIS process. In
     headless transport, executes in the standalone PyQGIS subprocess.
@@ -4712,10 +4720,12 @@ def qgis_eval(
     Returns: ``EvalResult`` with stdout, stderr, captured ``return_values``
     (if ``return_vars`` was given), and exception traceback (if any).
     """
-    if not allow_python_eval():
+    refusal = python_eval_refusal()
+    if refusal is not None:
         from qgis_mcp_workflows.errors import PythonEvalDisabledError
 
-        raise PythonEvalDisabledError()
+        reason, fix = refusal
+        raise PythonEvalDisabledError(reason, fix)
 
     from qgis_mcp_workflows.executors import get_executor
 
@@ -4780,50 +4790,166 @@ def config_path():
     return Path.home() / ".config" / "qgis-mcp-workflows" / "config.toml"
 
 
-def load_user_config() -> dict:
-    """Read ``config.toml``. A missing or unreadable file is an empty config."""
-    path = config_path()
-    if not path.is_file():
-        return {}
+_TOML_QUOTING_HINT = (
+    "In a double-quoted TOML string a backslash starts an escape, so write a Windows "
+    "path in single quotes (recipe_dir = 'C:\\Users\\me\\recipes') or with forward "
+    'slashes (recipe_dir = "C:/Users/me/recipes").'
+)
+_EVAL_ENV = "QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL"
+
+
+class ConfigProblem(BaseModel):
+    """Why ``config.toml`` exists but could not be used."""
+
+    path: str
+    error: str
+    hint: str
+
+    def sentence(self) -> str:
+        return f"{self.path} {self.error}. {self.hint}"
+
+
+def _read_user_config() -> tuple[dict, ConfigProblem | None]:
+    """``(data, problem)`` from ``config.toml``.
+
+    A missing file is ``({}, None)``. A file that exists but cannot be read,
+    is not UTF-8, or is not TOML is ``({}, problem)``: callers that only want
+    defaults can ignore ``problem``, but the eval gate must not (TASK-27).
+    A leading UTF-8 byte-order mark is allowed; Windows PowerShell 5.1 writes one.
+    """
     import tomllib
 
+    path = config_path()
     try:
-        with path.open("rb") as fh:
-            data = tomllib.load(fh)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        logger.warning("ignoring %s (%s)", path, exc)
-        return {}
-    return data if isinstance(data, dict) else {}
+        if not path.is_file():
+            return {}, None
+        raw = path.read_bytes()
+    except OSError as exc:
+        return {}, ConfigProblem(
+            path=str(path),
+            error=f"cannot be read ({exc})",
+            hint="Make it readable by this user, or delete it.",
+        )
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return {}, ConfigProblem(
+            path=str(path),
+            error=f"is not UTF-8 text ({exc})",
+            hint="Save it as UTF-8; Notepad's 'Unicode' option writes UTF-16.",
+        )
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        return {}, ConfigProblem(
+            path=str(path), error=f"does not parse as TOML ({exc})", hint=_TOML_QUOTING_HINT
+        )
+    return data, None
+
+
+def load_user_config() -> dict:
+    """Read ``config.toml``. A missing file is an empty config.
+
+    A file that cannot be read or parsed is also empty here, so transport,
+    host, and port fall back to the environment or their defaults. The eval
+    gate does not use this: it fails closed on such a file
+    (``python_eval_refusal``).
+    """
+    data, problem = _read_user_config()
+    if problem is not None:
+        logger.warning(
+            "ignoring %s qgis_eval is refused unless %s=1.", problem.sentence(), _EVAL_ENV
+        )
+    return data
+
+
+def user_config_problem() -> ConfigProblem | None:
+    """Why ``config.toml`` could not be used, or None when it is missing or parsed."""
+    return _read_user_config()[1]
+
+
+def _config_file_check() -> dict:
+    """The ``config_file`` entry of ``qgis_diagnose``: present and parsed, or why not."""
+    path = config_path()
+    problem = user_config_problem()
+    if problem is None:
+        try:
+            present = path.is_file()
+        except OSError:
+            present = False
+        return {"name": "config_file", "status": "ok", "detail": {"path": str(path), "present": present}}
+    return {
+        "name": "config_file",
+        "status": "error",
+        "detail": {
+            **problem.model_dump(),
+            "effect": (
+                f"qgis_eval is refused unless {_EVAL_ENV}=1. Transport, host, port, and "
+                "recipe_dir come from the environment or their defaults."
+            ),
+        },
+    }
+
+
+def python_eval_refusal() -> tuple[str, str] | None:
+    """``(reason, fix)`` when ``qgis_eval`` is refused, None when it may run.
+
+    ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL`` is ``1`` or ``0`` and wins over
+    the file, a broken file included. Any other value is ignored. Then
+    config.toml: a file that exists but cannot be read or parsed refuses eval,
+    because it may hold ``allow_python_eval = false`` (fail closed, TASK-27).
+    A present ``allow_python_eval`` that is not a TOML boolean also refuses.
+    A missing file or a missing key leaves eval on.
+    """
+    env = os.environ.get(_EVAL_ENV, "").strip()
+    if env == "1":
+        return None
+    if env == "0":
+        return (
+            f"{_EVAL_ENV}=0 (the environment wins over config.toml).",
+            f"set {_EVAL_ENV}=1 or unset it",
+        )
+    if env:
+        logger.warning("Unknown %s=%r; ignoring", _EVAL_ENV, env)
+    data, problem = _read_user_config()
+    if problem is not None:
+        logger.warning("refusing qgis_eval: %s", problem.sentence())
+        return (
+            f"{problem.sentence()} Until it parses, qgis_eval stays off in case the file "
+            "sets allow_python_eval = false.",
+            f"fix {problem.path} as described, or set {_EVAL_ENV}=1,",
+        )
+    if "allow_python_eval" not in data:
+        return None
+    value = data["allow_python_eval"]
+    if value is True:
+        return None
+    if value is False:
+        return (
+            "allow_python_eval is false.",
+            "set allow_python_eval = true in ~/.config/qgis-mcp-workflows/config.toml "
+            f"(or {_EVAL_ENV}=1)",
+        )
+    return (
+        f"allow_python_eval = {value!r} in {config_path()} is not a TOML boolean.",
+        "write allow_python_eval = true or allow_python_eval = false, without quotes,",
+    )
 
 
 def allow_python_eval() -> bool:
-    """Whether ``qgis_eval`` may run. Environment, then config.toml, then true.
-
-    ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL`` is ``1`` or ``0`` and wins over
-    the file. The file key is ``allow_python_eval`` (a TOML boolean). A missing
-    file, a missing key, or a value that is not a boolean leaves eval on.
-    """
-    env = os.environ.get("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", "").strip()
-    if env in ("1", "0"):
-        return env == "1"
-    if env:
-        logger.warning("Unknown QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=%r; ignoring", env)
-    cfg = load_user_config()
-    if "allow_python_eval" not in cfg:
-        return True
-    value = cfg["allow_python_eval"]
-    if isinstance(value, bool):
-        return value
-    logger.warning("ignoring allow_python_eval=%r in %s", value, config_path())
-    return True
+    """Whether ``qgis_eval`` may run. See ``python_eval_refusal`` for the rules."""
+    return python_eval_refusal() is None
 
 
 def recipe_directory():
-    """User recipe directory, or None when it is off.
+    """``(directory, off_reason)`` for user recipes.
 
     ``QGIS_MCP_WORKFLOWS_RECIPE_DIR`` wins over ``recipe_dir`` in config.toml.
-    An empty value, ``0``, ``off``, or ``false`` turns the directory off.
-    A missing key leaves it off. This does not follow ``allow_python_eval``.
+    An empty value, ``0``, ``off``, or ``false`` turns the directory off, and so
+    do a missing key, ``recipe_dir = false``, and a blank string; then
+    ``off_reason`` is None. A config.toml that cannot be read or parsed, or a
+    ``recipe_dir`` that is not a string, also leaves it off, and ``off_reason``
+    says why. This does not follow ``allow_python_eval``.
     """
     from pathlib import Path
 
@@ -4831,17 +4957,22 @@ def recipe_directory():
     if env is not None:
         text = env.strip()
         if text.lower() in ("", "0", "off", "false"):
-            return None
-        return Path(text)
-    cfg = load_user_config()
+            return None, None
+        return Path(text), None
+    cfg, problem = _read_user_config()
+    if problem is not None:
+        return None, f"A user recipe directory is off because {problem.sentence()}"
     if "recipe_dir" not in cfg:
-        return None
+        return None, None
     value = cfg["recipe_dir"]
-    if isinstance(value, str) and value.strip():
-        return Path(value.strip())
-    if value not in (None, False, ""):
-        logger.warning("ignoring recipe_dir=%r in %s", value, config_path())
-    return None
+    if isinstance(value, str):
+        return (Path(value.strip()), None) if value.strip() else (None, None)
+    if value is False:
+        return None, None
+    return None, (
+        f"recipe_dir = {value!r} in {config_path()} is not a string, so the user recipe "
+        "directory is off. Set it to a directory path in single quotes."
+    )
 
 
 def resolve_transport(cli: str | None) -> tuple[str, str]:

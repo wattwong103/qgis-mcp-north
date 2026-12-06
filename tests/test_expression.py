@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,9 @@ def test_expression_adds_a_column(fake_executor, tmp_path):
     )
     cmd, params = fake_executor.calls[0]
     assert cmd == "apply_expression"
-    assert params["layer_path"].endswith("wards.gpkg") and params["layer_path"].startswith("/")
+    # Absolute on the host OS: "/tmp/..." on POSIX, "C:\\tmp\\..." on Windows.
+    assert os.path.isabs(params["layer_path"])
+    assert Path(params["layer_path"]).parts[-2:] == ("tmp", "wards.gpkg")
     assert params["output_path"].endswith("diff.gpkg")
     assert params["expression"] == '"sim" - "obs"'
     assert params["field_name"] == "diff"
@@ -78,7 +81,8 @@ def test_filter_only_omits_the_column(fake_executor, tmp_path):
     assert params["filter"] == '"pop" > 0'
     assert "expression" not in params
     assert "field_name" not in params
-    assert params["layer_path"].startswith("/") and "~" not in params["layer_path"]
+    assert os.path.isabs(params["layer_path"]) and "~" not in params["layer_path"]
+    assert Path(params["layer_path"]).parts[-2:] == ("data", "wards.gpkg")
     assert result.field_added is None
     assert result.n_output == 4
 
