@@ -685,6 +685,7 @@ class PanelGroup(BaseModel):
     capped: bool
     panels: Annotated[list[int], Field(description="Row-major indices of the panels on this scale.")]
     empty: Annotated[bool, Field(description="No panel in this group has a value for a zone on the layer (e.g. its only numbers were on CSV keys no zone carries). Its panels draw no values, and vmin, vmax and data_max are placeholders.")]
+    scale: Annotated[str, Field(description="'linear' or 'log'. vmin, vmax and data_max are in real units either way.")] = "linear"
 
 
 class PanelsResult(ComposeLayoutResult):
@@ -699,6 +700,7 @@ class PanelsResult(ComposeLayoutResult):
     colorbar_boxes_mm: Annotated[list[list[float]], Field(description="Each colour bar's [x, y, width, height], one per group.")]
     difference_columns: Annotated[list[str], Field(description="Columns computed as name = left - right and joined into the CSV before scaling.")] = []
     panel_extents: Annotated[list[list[float]] | None, Field(description="One [xmin, ymin, xmax, ymax] per panel when the caller set panel_extents; otherwise null and every panel shares one frame.")] = None
+    log_dropped: Annotated[list[int], Field(description="Under scale='log': per panel (row-major), values that were 0 or below or not finite, drawn as no value. Blank cells are not counted. Empty under linear.")] = []
 
 
 class DiagramMapResult(RenderResult):
@@ -4112,6 +4114,27 @@ def _panel_extent_boxes(panel_extents: list | None, n_panels: int,
     return boxes
 
 
+def _refuse_log_groups_without_positive_values(columns: list[dict[str, float]], log_dropped: list[int],
+                                               rows: int, cols: int, share: str) -> None:
+    """A log scale needs a positive value: refuse a group whose values were all 0 or below.
+
+    A group with no values at all (its CSV keys are on no zone) still renders
+    and is flagged empty, as under linear.
+    """
+    from qgis_mcp_workflows.panels import panel_group
+
+    n_groups = {"row": rows, "column": cols}.get(share, 1)
+    for g in range(n_groups):
+        members = [i for i in range(rows * cols) if panel_group(i, rows, cols, share) == g]
+        dropped = sum(log_dropped[i] for i in members)
+        if dropped and not any(columns[i] for i in members):
+            where = "the shared scale" if share == "all" else f"{share} {g}"
+            raise InvalidArgumentError(
+                f"{where} has no positive value for a log scale ({dropped} value(s) are 0, negative or not finite).",
+                next_step="use scale='linear' for that data, or fix the inputs, then retry",
+            )
+
+
 def _drop_keys_off_the_layer(columns: list[dict[str, float]], csv_keys: set[str], layer_keys: set[str],
                              join_field: str) -> tuple[list[dict[str, float]], list[str]]:
     """``columns`` without CSV keys that no zone carries, and those keys, sorted.
@@ -4150,7 +4173,8 @@ def qgis_compose_panels(
     row_labels: Annotated[list[str] | None, Field(description="One label left of each row, rotated; may hold a line break, e.g. 'Origins\\nR² = 0.79'.")] = None,
     share_scale: Annotated[Literal["row", "column", "all"], Field(description='Panels that share one colour scale and bar: "row" (bar right of each row), "column" (bar under each column) or "all" (one bar).')] = "row",
     palettes: Annotated[list[str] | None, Field(description='Palette per scale group, ColorBrewer or scientific names (e.g. ["Reds", "Blues"]); one name is used for every group. Default ["YlOrRd"].')] = None,
-    vmin: Annotated[float | None, Field(description="Bottom of every scale. Default: min(0, the group's smallest value).")] = None,
+    vmin: Annotated[float | None, Field(description="Bottom of every scale. Default: min(0, the group's smallest value); under scale='log', the group's smallest positive value, and an explicit vmin must be above 0.")] = None,
+    scale: Annotated[Literal["linear", "log"], Field(description="'log' colours on a log10 scale with ticks on powers of ten (0.01, 0.1, 1); values of 0 or below are drawn as no value and counted in log_dropped. Not with difference_columns.")] = "linear",
     cap_percentile: Annotated[float, Field(description="Top of each scale as a percentile of its group's values (linear interpolation). Values above it take the top colour and the top tick reads '≥ x'. 100 is the maximum.", gt=0.0, le=100.0)] = 100.0,
     colorbar: Annotated[bool, Field(description="Draw one colour bar per scale group.")] = True,
     colorbar_labels: Annotated[list[str] | None, Field(description="Label above each colour bar; one label is used for every bar.")] = None,
@@ -4193,7 +4217,14 @@ def qgis_compose_panels(
     """
     from qgis_mcp_workflows.errors import PluginOutdatedError
     from qgis_mcp_workflows.executors import get_executor
-    from qgis_mcp_workflows.panels import group_scales, panel_group, parse_difference_columns, ticks
+    from qgis_mcp_workflows.panels import (
+        group_scales,
+        log_ticks,
+        panel_group,
+        parse_difference_columns,
+        split_positive,
+        ticks,
+    )
 
     try:
         diffs = parse_difference_columns(difference_columns)
@@ -4205,6 +4236,16 @@ def qgis_compose_panels(
                 "with qgis_expression and write that column into the CSV"
             ),
         ) from None
+    if scale == "log" and diffs:
+        raise InvalidArgumentError(
+            "scale='log' cannot draw difference_columns: a difference can be 0 or negative.",
+            next_step="use scale='linear' with difference_columns, or drop them",
+        )
+    if scale == "log" and vmin is not None and not vmin > 0:
+        raise InvalidArgumentError(
+            f"vmin={vmin:g} cannot start a log scale; it must be above 0.",
+            next_step="pass vmin > 0, or leave it unset for the smallest positive value",
+        )
     boxes = _panel_extent_boxes(panel_extents, rows * cols, extent)
     n_groups = {"row": rows, "column": cols}.get(share_scale, 1)
     palettes = list(palettes) if palettes is not None else ["YlOrRd"]
@@ -4224,29 +4265,40 @@ def qgis_compose_panels(
             f"value_csv has no number for any zone on the layer in {value_fields}: those cells are blank or text.",
             next_step="name the numeric CSV columns in value_fields, then retry",
         )
-    scales = group_scales([list(c.values()) for c in columns], rows, cols, share_scale, vmin, cap_percentile)
-    for g, scale in enumerate(scales):
+    log_dropped: list[int] = []
+    if scale == "log":
+        split = [split_positive(column) for column in columns]
+        columns = [kept for kept, _ in split]
+        log_dropped = [n for _, n in split]
+        _refuse_log_groups_without_positive_values(columns, log_dropped, rows, cols, share_scale)
+    scales = group_scales([list(c.values()) for c in columns], rows, cols, share_scale, vmin, cap_percentile,
+                          scale=scale)
+    for g, group_scale in enumerate(scales):
         where = "the shared scale" if share_scale == "all" else f"{share_scale} {g}"
-        if scale.empty:
+        if group_scale.empty:
             # North 2026-11-10: render it and flag it (PanelGroup.empty), not refuse.
             logger.warning("compose_panels: %s has no value for any zone on the layer; its panels draw "
                            "no values and the result flags the group empty", where)
-        if scale.vmax < scale.vmin:
+        if group_scale.vmax < group_scale.vmin:
             raise InvalidArgumentError(
-                f"vmin={vmin:g} is above the top of {where} ({scale.vmax:g}), so its colours would run backwards. "
-                "Lower vmin, or leave it unset for min(0, data min)."
+                f"vmin={vmin:g} is above the top of {where} ({group_scale.vmax:g}), so its colours would run "
+                "backwards. Lower vmin, or leave it unset for min(0, data min)."
             )
 
     def one_per_group(options: list[str], g: int) -> str:
         return options[g] if len(options) > 1 else options[0]
 
-    groups = [{"palette": one_per_group(palettes, g), "vmin": s.vmin, "vmax": s.vmax,
-               "ticks": [list(t) for t in ticks(s, n_ticks, tick_format)],
+    # Under log the plugin gets log10 values and bounds, so its linear colour mapping draws a log scale.
+    drawn = math.log10 if scale == "log" else float
+    tick_marks = log_ticks if scale == "log" else ticks
+    groups = [{"palette": one_per_group(palettes, g), "vmin": drawn(s.vmin), "vmax": drawn(s.vmax),
+               "ticks": [list(t) for t in tick_marks(s, n_ticks, tick_format)],
                "label": one_per_group(colorbar_labels, g) if colorbar_labels else None}
               for g, s in enumerate(scales)]
     params = {
         "zones_path": abs_zones, "join_field": join_field, "rows": rows, "cols": cols,
-        "panels": [{"values": columns[i], "group": panel_group(i, rows, cols, share_scale)}
+        "panels": [{"values": {key: drawn(value) for key, value in columns[i].items()},
+                    "group": panel_group(i, rows, cols, share_scale)}
                    for i in range(rows * cols)],
         "groups": groups, "output_path": user_abs(output_path),
         "column_titles": column_titles, "row_labels": row_labels, "unmatched": unmatched,
@@ -4265,8 +4317,9 @@ def qgis_compose_panels(
         output_path=result["output_path"], format=result["format"], n_layers=result["n_layers"],
         items=result["items"], page_size_mm=result["page_size_mm"], n_panels=result["n_panels"],
         groups=[PanelGroup(palette=g["palette"], vmin=s.vmin, vmax=s.vmax, data_max=s.data_max,
-                           capped=s.capped, panels=list(s.panels), empty=s.empty)
+                           capped=s.capped, panels=list(s.panels), empty=s.empty, scale=scale)
                 for g, s in zip(groups, scales, strict=True)],
+        log_dropped=log_dropped,
         fonts_missing=result["fonts_missing"], n_matched=result["n_matched"], n_unmatched=result["n_unmatched"],
         n_csv_keys_unmatched=len(off_layer), csv_keys_unmatched_sample=off_layer[:_UNMATCHED_SAMPLE],
         panel_boxes_mm=result["panel_boxes_mm"], colorbar_boxes_mm=result["colorbar_boxes_mm"],

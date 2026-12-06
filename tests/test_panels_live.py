@@ -382,3 +382,16 @@ def test_a_group_left_without_values_still_renders(server_on, tmp_path):
     assert [g.empty for g in res.groups] == [True, False]
     assert res.items.count("tick:0") == 1  # a flat scale has one tick
 
+
+
+def test_log_scale_puts_a_decade_midpoint_at_the_middle_colour(server_on, headless, zones, tmp_path):
+    # One shared group from 1 to 100 on a log scale: 10 sits exactly in the middle.
+    shares = tmp_path / "log.csv"
+    shares.write_text("zone_id,p0,p1\nA,10,1\nB,,100\n", encoding="utf-8")
+    out = tmp_path / "log.png"
+    res = server_on.qgis_compose_panels(
+        zones_path=zones, value_csv=str(shares), value_fields=["p0", "p1"], rows=1, cols=2,
+        output_path=str(out), share_scale="row", scale="log", palettes=["Reds"], extent=A_BBOX,
+        dpi=DPI, width_mm=120.0, height_mm=70.0)
+    assert (res.groups[0].vmin, res.groups[0].vmax) == (1.0, 100.0)
+    assert _centre(headless, out, res.panel_boxes_mm[0]) == _expected(headless, "Reds", 0.5)
