@@ -243,14 +243,20 @@ def test_a_top_level_eval_key_wins_over_a_nested_copy(cfg):
     assert server.allow_python_eval() is False
 
 
+# tomllib in CPython 3.12.16 raises RecursionError ("TOML key has more than
+# the allowed 1000 parts") past this, and eval then fails closed. 1000 parts
+# still parses there and on older 3.12, and a recursive walk of the dict hits
+# the recursion limit, so these tests keep exercising the iterative search.
+_DEEP_KEY_PARTS = 1000
+
+
 def test_a_very_deep_table_without_the_key_leaves_eval_on(cfg):
-    # tomllib builds this 3000-deep dict without recursing; the key search must not recurse either.
-    cfg.write_text("[" + ".".join(["t"] * 3000) + "]\nx = 1\n", encoding="utf-8")
+    cfg.write_text("[" + ".".join(["t"] * _DEEP_KEY_PARTS) + "]\nx = 1\n", encoding="utf-8")
     assert server.allow_python_eval() is True
 
 
-def _deep_header(root: str, depth: int = 3000) -> str:
-    """A 6 KB file whose ``root`` key is a dict ``depth`` levels deep (repr() overflows)."""
+def _deep_header(root: str, depth: int = _DEEP_KEY_PARTS - 1) -> str:
+    """A dotted header of ``_DEEP_KEY_PARTS`` whose ``root`` value is a deep table."""
     return "[" + ".".join([root] + ["t"] * depth) + "]\nx = 1\n"
 
 
