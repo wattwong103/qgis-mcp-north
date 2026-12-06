@@ -129,3 +129,11 @@ def test_a_group_without_values_is_flagged_empty():
     empty, full = group_scales([[], [], [1.0], [2.0]], 2, 2, "row", None, 100)
     assert empty.empty and not full.empty
     assert (empty.vmin, empty.vmax, empty.data_max, empty.capped) == (0.0, 0.0, 0.0, False)
+
+
+def test_a_capped_flat_scale_keeps_its_top_mark():
+    # Codex 2026-12-06: values [1, 1, 100] capped at the 50th percentile give vmin = vmax = 1 but
+    # saturate everything above 1, so the single tick must read "≥ 1", linear or log.
+    capped_flat = GroupScale(vmin=1.0, vmax=1.0, data_max=100.0, capped=True, panels=(0,))
+    assert log_ticks(capped_flat, 5, ".3g") == [(0.0, "≥ 1")]
+    assert ticks(capped_flat, 5, ".3g") == [(0.0, "≥ 1")]

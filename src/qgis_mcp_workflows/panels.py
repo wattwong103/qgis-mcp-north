@@ -143,7 +143,7 @@ def log_ticks(scale: GroupScale, n: int, spec: str) -> list[tuple[float, str]]:
     decade tick that would sit on top of it.
     """
     if scale.vmax == scale.vmin:
-        return [(0.0, format(scale.vmin, spec))]
+        return _flat_tick(scale, spec)
     lo, hi = math.log10(scale.vmin), math.log10(scale.vmax)
     span = hi - lo
     decades = range(math.ceil(lo - _DECADE_EPS), math.floor(hi + _DECADE_EPS) + 1)
@@ -155,10 +155,16 @@ def log_ticks(scale: GroupScale, n: int, spec: str) -> list[tuple[float, str]]:
     return out
 
 
+def _flat_tick(scale: GroupScale, spec: str) -> list[tuple[float, str]]:
+    """The one tick of a flat scale; capped (values above it saturate) it reads ``≥ x``."""
+    label = format(scale.vmin, spec)
+    return [(0.0, "≥ " + label if scale.capped else label)]
+
+
 def ticks(scale: GroupScale, n: int, spec: str) -> list[tuple[float, str]]:
     """``n`` evenly spaced (position 0..1, label) pairs; ``≥`` marks a capped top."""
     if scale.vmax == scale.vmin:
-        return [(0.0, format(scale.vmin, spec))]
+        return _flat_tick(scale, spec)
     out = []
     for k in range(n):
         position = k / (n - 1)
