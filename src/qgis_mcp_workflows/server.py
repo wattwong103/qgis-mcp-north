@@ -701,6 +701,7 @@ class PanelsResult(ComposeLayoutResult):
     difference_columns: Annotated[list[str], Field(description="Columns computed as name = left - right and joined into the CSV before scaling.")] = []
     panel_extents: Annotated[list[list[float]] | None, Field(description="One [xmin, ymin, xmax, ymax] per panel when the caller set panel_extents; otherwise null and every panel shares one frame.")] = None
     log_dropped: Annotated[list[int], Field(description="Under scale='log': per panel (row-major), values that were 0 or below or not finite, drawn as no value. Blank cells are not counted. Empty under linear.")] = []
+    map_crs: Annotated[str | None, Field(description="The CRS every panel was drawn in when map_crs was set (authid, or WKT for a CRS without one); null when panels used the zones' CRS.")] = None
 
 
 class DiagramMapResult(RenderResult):
@@ -4130,7 +4131,28 @@ def _dispatch_panels(params: dict) -> dict:
         if "BOUNDARY_LAYER:" in err.message:
             detail = err.message.split("BOUNDARY_LAYER:", 1)[1].split("Next:", 1)[0].strip()
             raise InvalidArgumentError(detail, next_step="pass a line or polygon file in boundary_paths") from err
+        if "MAP_CRS:" in err.message:
+            detail = err.message.split("MAP_CRS:", 1)[1].split("Next:", 1)[0].strip()
+            raise InvalidArgumentError(
+                f"map_crs: {detail} Use an EPSG code such as EPSG:6677 (JGD2011 / Japan Plane Rectangular IX).",
+                next_step="pass a valid map_crs, or leave it unset to draw in the zones' CRS",
+            ) from err
         raise
+
+
+def _normalized_map_crs(map_crs: str | int | None) -> str | None:
+    """``map_crs`` as the text the plugin reads: an int is an EPSG code; blank is refused."""
+    if map_crs is None:
+        return None
+    if isinstance(map_crs, int) and not isinstance(map_crs, bool) and map_crs > 0:
+        return f"EPSG:{map_crs}"
+    text = map_crs.strip() if isinstance(map_crs, str) else ""
+    if not text:
+        raise InvalidArgumentError(
+            f"map_crs {map_crs!r} is not a CRS.",
+            next_step="pass an EPSG code such as 'EPSG:6677', or leave map_crs unset",
+        )
+    return text
 
 
 def _refuse_log_groups_without_positive_values(columns: list[dict[str, float]], log_dropped: list[int],
@@ -4215,6 +4237,7 @@ def qgis_compose_panels(
     boundary_paths: Annotated[list[str] | None, Field(description="Line or polygon files drawn as thin outlines over every panel (e.g. assets/zones_tokyo23.gpkg for ward boundaries). They do not change the frame.")] = None,
     boundary_width_mm: Annotated[float, Field(description="Boundary outline width in mm.", ge=0.0, le=5.0)] = 0.25,
     boundary_color: Annotated[str, Field(description="Boundary outline colour.")] = "#333333",
+    map_crs: Annotated[str | int | None, Field(description="Draw every panel in this CRS, e.g. 'EPSG:6677' (JGD2011 / Japan Plane Rectangular IX, Tokyo), so cells and wards keep their ground shape; a bare integer is an EPSG code. Default: the zones' CRS (degrees draw about 23% too wide at Tokyo). extent and panel_extents stay in the zones' CRS.")] = None,
 ) -> PanelsResult:
     """Compose a grid of map panels on linked colour scales, with colour bars. Figure tool.
 
@@ -4268,6 +4291,7 @@ def qgis_compose_panels(
             next_step="pass vmin > 0, or leave it unset for the smallest positive value",
         )
     boxes = _panel_extent_boxes(panel_extents, rows * cols, extent)
+    map_crs_text = _normalized_map_crs(map_crs)
     n_groups = {"row": rows, "column": cols}.get(share_scale, 1)
     palettes = list(palettes) if palettes is not None else ["YlOrRd"]
     _refuse_bad_panel_arguments(
@@ -4337,10 +4361,13 @@ def qgis_compose_panels(
     if abs_boundaries is not None:
         params.update(boundary_paths=abs_boundaries, boundary_width_mm=boundary_width_mm,
                       boundary_color=boundary_color)
+    if map_crs_text is not None:
+        params["map_crs"] = map_crs_text
     result = _dispatch_panels(params)
-    if boxes is not None and "extents_applied" not in result:
-        raise PluginOutdatedError(_executor_transport_name())
-    if abs_boundaries is not None and "n_boundaries" not in result:
+    # An older plugin swallows unknown keys in **kwargs and draws the old figure, so each control is echoed.
+    if ((boxes is not None and "extents_applied" not in result)
+            or (abs_boundaries is not None and "n_boundaries" not in result)
+            or (map_crs_text is not None and "map_crs" not in result)):
         raise PluginOutdatedError(_executor_transport_name())
     return PanelsResult(
         output_path=result["output_path"], format=result["format"], n_layers=result["n_layers"],
@@ -4349,6 +4376,7 @@ def qgis_compose_panels(
                            capped=s.capped, panels=list(s.panels), empty=s.empty, scale=scale)
                 for g, s in zip(groups, scales, strict=True)],
         log_dropped=log_dropped,
+        map_crs=result.get("map_crs") if map_crs_text is not None else None,
         fonts_missing=result["fonts_missing"], n_matched=result["n_matched"], n_unmatched=result["n_unmatched"],
         n_csv_keys_unmatched=len(off_layer), csv_keys_unmatched_sample=off_layer[:_UNMATCHED_SAMPLE],
         panel_boxes_mm=result["panel_boxes_mm"], colorbar_boxes_mm=result["colorbar_boxes_mm"],

@@ -468,3 +468,39 @@ def test_boundary_layer_errors_keep_their_hint(fake_executor, csv_path, tmp_path
     fake_executor.responses["compose_panels"] = points
     with pytest.raises(InvalidArgumentError, match=r"point layer.*Next:"):
         _call(csv_path, tmp_path, boundary_paths=[wards])
+
+
+def test_map_crs_is_normalised_and_echoed(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "map_crs": p["map_crs"]}
+    result = _call(csv_path, tmp_path, map_crs=6677)
+    assert fake_executor.calls[-1][1]["map_crs"] == "EPSG:6677"
+    assert result.map_crs == "EPSG:6677"
+
+
+def test_map_crs_stays_out_of_a_call_without_it(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    result = _call(csv_path, tmp_path)
+    assert "map_crs" not in fake_executor.calls[-1][1]
+    assert result.map_crs is None
+
+
+def test_an_empty_map_crs_is_refused(fake_executor, csv_path, tmp_path):
+    with pytest.raises(InvalidArgumentError, match=r"map_crs.*Next:"):
+        _call(csv_path, tmp_path, map_crs="  ")
+    assert _rendered(fake_executor) == []
+
+
+def test_an_old_plugin_that_ignores_map_crs_is_reported(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    with pytest.raises(PluginOutdatedError):
+        _call(csv_path, tmp_path, map_crs="EPSG:6677")
+
+
+def test_an_invalid_map_crs_keeps_its_hint(fake_executor, csv_path, tmp_path):
+    def invalid(params):
+        raise ExecutorError("compose_panels", "MAP_CRS: EPSG:99999 is not a valid CRS. "
+                                              "Next: pass an EPSG code such as EPSG:6677")
+
+    fake_executor.responses["compose_panels"] = invalid
+    with pytest.raises(InvalidArgumentError, match=r"EPSG:99999.*EPSG:6677.*Next:"):
+        _call(csv_path, tmp_path, map_crs="EPSG:99999")

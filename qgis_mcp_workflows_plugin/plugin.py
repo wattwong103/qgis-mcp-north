@@ -4541,6 +4541,7 @@ class QgisMCPServer(QObject):
         boundary_paths=None,
         boundary_width_mm=0.25,
         boundary_color="#333333",
+        map_crs=None,
         **kwargs,
     ):
         """A print layout of rows x cols map panels on linked colour scales (TASK-22).
@@ -4550,6 +4551,8 @@ class QgisMCPServer(QObject):
         ticks, label); this handler colours, lays out and exports.
         ``boundary_paths`` are drawn as outlines over every panel (TASK-26) and
         echoed as ``n_boundaries``, so a server can tell this plugin knows them.
+        ``map_crs`` draws every panel in that CRS; ``extent`` and ``extents`` stay
+        in the zones' CRS and are transformed as boxes. It is echoed as ``map_crs``.
         """
         project = QgsProject.instance()
         transient_ids = []
@@ -4587,6 +4590,12 @@ class QgisMCPServer(QObject):
                 project.addMapLayer(boundary, False)
                 transient_ids.append(boundary.id())
 
+            target_crs = self._panel_map_crs(map_crs) if map_crs else zones.crs()
+            to_map = QgsCoordinateTransform(zones.crs(), target_crs, project) if map_crs else None
+
+            def framed(box):
+                return to_map.transformBoundingBox(box) if to_map is not None else box
+
             panel_rects = None
             if extents is not None:
                 if len(extents) != len(layers):
@@ -4595,12 +4604,12 @@ class QgisMCPServer(QObject):
                         "Next: pass one [xmin, ymin, xmax, ymax] per panel"
                     )
                 panel_rects = [
-                    QgsRectangle(float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+                    framed(QgsRectangle(float(box[0]), float(box[1]), float(box[2]), float(box[3])))
                     for box in extents
                 ]
                 rect = panel_rects[0]
             elif extent is not None:
-                rect = QgsRectangle(extent[0], extent[1], extent[2], extent[3])
+                rect = framed(QgsRectangle(extent[0], extent[1], extent[2], extent[3]))
             else:
                 # The zones drawn in any panel (hidden ones leave the frame), plus 2%.
                 rect = None
@@ -4612,6 +4621,7 @@ class QgisMCPServer(QObject):
                             rect.combineExtentWith(layer.extent())
                 if rect is None:
                     rect = QgsRectangle(zones.extent())
+                rect = framed(rect)  # pad 2% in the map CRS, after the transform
                 dx, dy = rect.width() * 0.02, rect.height() * 0.02
                 rect = QgsRectangle(rect.xMinimum() - dx, rect.yMinimum() - dy,
                                     rect.xMaximum() + dx, rect.yMaximum() + dy)
@@ -4653,7 +4663,7 @@ class QgisMCPServer(QObject):
                 m.attemptResize(QgsLayoutSize(box[2], box[3], mm))
                 m.setLayers([*boundaries, layer])  # top first: outlines over the coloured zones
                 m.setKeepLayerSet(True)
-                m.setCrs(zones.crs())
+                m.setCrs(target_crs)
                 m.zoomToExtent(panel_rects[i] if panel_rects is not None else rect)
                 items.append(f"panel:{i}")
                 boxes.append([round(v, 3) for v in box])
@@ -4742,6 +4752,8 @@ class QgisMCPServer(QObject):
                 body["extents_applied"] = True
             if boundary_paths is not None:
                 body["n_boundaries"] = len(boundaries)
+            if map_crs:
+                body["map_crs"] = target_crs.authid() or target_crs.toWkt()
             return body
         finally:
             for tid in transient_ids:
@@ -4749,6 +4761,22 @@ class QgisMCPServer(QObject):
                     project.removeMapLayer(tid)
                 except Exception:
                     pass
+
+    def _panel_map_crs(self, text):
+        """The CRS ``map_crs`` names (TASK-26), or a MAP_CRS error with a hint."""
+        crs = QgsCoordinateReferenceSystem(str(text))
+        if not crs.isValid():
+            factory = getattr(QgsCoordinateReferenceSystem, "fromUserInput", None)
+            if callable(factory):
+                try:
+                    made = factory(str(text))
+                except Exception:
+                    made = None
+                if made is not None and made.isValid():
+                    crs = made
+        if not crs.isValid():
+            raise Exception(f"MAP_CRS: {text} is not a valid CRS. Next: pass an EPSG code such as EPSG:6677")
+        return crs
 
     def _boundary_layers(self, boundary_paths, width_mm, color):
         """Outline-only layers for every panel (TASK-26). They never set the frame.

@@ -447,3 +447,62 @@ def test_transparent_outline_leaves_cells_borderless(headless, zones, tmp_path, 
     edge = left + (139.0 - frame[0]) * scale             # A's left edge
     colour = _pixel(headless, out, edge + 0.4, y + h / 2, dpi=150)
     assert (colour == _expected(headless, "Reds", 1.0)) is fill_inside
+
+
+ASPECT = r'''
+from qgis.PyQt.QtGui import QColor, QImage
+img = QImage(PNG)
+x0, y0 = int(BOX[0] / 25.4 * PDPI), int(BOX[1] / 25.4 * PDPI)
+x1, y1 = int((BOX[0] + BOX[2]) / 25.4 * PDPI), int((BOX[1] + BOX[3]) / 25.4 * PDPI)
+want = QColor(FILL)
+xs, ys = [], []
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        c = img.pixelColor(x, y)
+        if abs(c.red() - want.red()) < 8 and abs(c.green() - want.green()) < 8 and abs(c.blue() - want.blue()) < 8:
+            xs.append(x)
+            ys.append(y)
+result = (max(xs) - min(xs) + 1) / (max(ys) - min(ys) + 1) if xs else None
+'''
+
+
+def _cell_zone(tmp_path):
+    from qgis_mcp_workflows.jismesh import cell_bounds
+
+    x0, y0, x1, y1 = cell_bounds("533946113")
+    ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+    path = tmp_path / "cell.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"zone_id": "C"},
+         "geometry": {"type": "Polygon", "coordinates": [ring]}}]}), encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize(("map_crs", "ratio"), [("EPSG:6677", 1.2235), (None, 1.5)])
+def test_map_crs_keeps_a_500m_cell_true_to_shape(headless, tmp_path, map_crs, ratio):
+    # Ground truth 2026-12-06: 565.78 m x 462.30 m, ratio 1.2238 (pyproj Geod GRS80);
+    # drawn in degrees the cell is 1/160 x 1/240, ratio 1.5.
+    out = tmp_path / f"cell_{map_crs or 'zones'}.png"
+    extra = {"map_crs": map_crs} if map_crs else {}
+    res = _compose(headless, _cell_zone(tmp_path), out, [{"values": {"C": 1.0}, "group": 0}], [_group()],
+                   extent=None, outline_color="transparent", dpi=150, **extra)
+    fill = _expected(headless, "Reds", 1.0)
+    got = _run(headless, ASPECT, PNG=str(out), BOX=res["panel_boxes_mm"][0], PDPI=150, FILL=fill)
+    assert got == pytest.approx(ratio, rel=0.02)
+    if map_crs:
+        assert res["map_crs"] == "EPSG:6677"
+
+
+def test_extent_in_the_zones_crs_still_frames_the_zone_under_map_crs(headless, zones, tmp_path):
+    out = tmp_path / "framed.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], map_crs="EPSG:6677")
+    assert _centre(headless, out, res["panel_boxes_mm"][0]) == _expected(headless, "Reds", 1.0)
+
+
+def test_panel_extents_are_transformed_under_map_crs(headless, zones, tmp_path):
+    out = tmp_path / "two_frames.png"
+    b_bbox = [139.5, 35.0, 139.6, 35.1]
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}, {"values": {"B": 1.0}, "group": 0}],
+                   [_group()], cols=2, extent=None, extents=[A_BBOX, b_bbox], map_crs="EPSG:6677")
+    fill = _expected(headless, "Reds", 1.0)
+    assert [_centre(headless, out, box) for box in res["panel_boxes_mm"]] == [fill, fill]
