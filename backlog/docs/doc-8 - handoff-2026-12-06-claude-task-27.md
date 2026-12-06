@@ -10,7 +10,7 @@ created_date: '2026-12-06 21:00'
 TASK-27. The suite on main (aa9d7b5) on win: 938 passed, 6 failed. Five were new. Three had POSIX-only path asserts and two wrote `recipe_dir = "C:\..."` into TOML. Behind the two was a security bug: `load_user_config()` dropped a config.toml that did not parse, so `allow_python_eval = false` was lost and `qgis_eval` ran again.
 
 ## Done
-- Branch `task/task-27-config-parse-fail-closed`, worktree `C:/Users/north/work/worktrees/qgis-mcp-north-task-27` (venv from `uv sync --frozen --offline --all-extras`), 2 commits on aa9d7b5: fix plus docs, then the review round.
+- Branch `task/task-27-config-parse-fail-closed`, worktree `C:/Users/north/work/worktrees/qgis-mcp-north-task-27` (venv from `uv sync --frozen --offline --all-extras`), 4 commits on aa9d7b5: fix plus docs (d641a9c), review round (46bc550), confirmation round (52edd18), handoff.
 - Policy (North chose from options, 2026-12-06):
   - The eval gate fails closed. It refuses eval when config.toml exists but cannot be used.
   - It also refuses when `allow_python_eval` is not a boolean, when the key sits in a `[table]`, or when the env var holds a value other than `1`/`0`.
@@ -34,13 +34,16 @@ TASK-27. The suite on main (aa9d7b5) on win: 938 passed, 6 failed. Five were new
   - security-reviewer (fresh context): no CRITICAL or HIGH; 2 MEDIUM, 3 LOW.
   - Codex (gpt-6.1-sol, diff on stdin): REQUEST_CHANGES with 1 HIGH (directory or dangling link read as "missing") and 1 MEDIUM (`ValueError`/`RecursionError`).
   - All fixed test-first in the review round. The two security MEDIUMs changed documented behaviour, so North chose those.
-  - Codex confirmation round: see the PR.
+  - Codex confirmation round on the fix delta: it confirmed the round-1 fixes and found one new MEDIUM. `_short_repr` called `repr()` on a 3000-deep table and raised `RecursionError`.
+  - Fixed in 52edd18: tables and arrays are named, never printed. While fixing it I found the same class at startup and fixed it too: `str()`/`int()` on the file's `transport`/`host`/`port` could crash `main()`. File values are now type-checked; env values stay strict.
+  - 52edd18 has had no third Codex pass. Its 8 tests were written red first.
 
 ## Evidence
 - RED first:
   - 13 new tests failed on the unchanged source, including the uncaught `UnicodeDecodeError` for UTF-16.
   - Review round: 8 failed, then 10 more for the env and nested-key cases.
-- Final run, `uv run --no-sync pytest tests/ -q`: 979 passed, 3 skipped, 1 failed. The failure is the known WinError 32 lock in `test_headless_executor.py::test_add_vector_layer_returns_layer_id`, the same on main.
+  - Confirmation round: 8 failed.
+- Final run, `uv run --no-sync pytest tests/ -q`: 988 passed, 3 skipped, 1 failed. The failure is the known WinError 32 lock in `test_headless_executor.py::test_add_vector_layer_returns_layer_id`, the same on main.
 - `uv tool run ruff@0.16.5 check src/ tests/`: clean.
 - The plugin is untouched; all 11 files parse at `feature_version=(3, 9)`.
 - Review artefacts: `C:/Users/north/work/claude/2026-12-06-task-27-review/` (bundles, verdicts, PR body).
@@ -60,4 +63,7 @@ TASK-27. The suite on main (aa9d7b5) on win: 938 passed, 6 failed. Five were new
 ## Who owns next
 North: review and merge the PR.
 
-**Status: STATUS_PLACEHOLDER**
+**Status: DONE_WITH_CONCERNS**
+- LOW: no third Codex pass on 52edd18.
+- LOW: not run on macOS.
+- Info: the version bump has been left to North.
