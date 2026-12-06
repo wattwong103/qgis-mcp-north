@@ -56,7 +56,7 @@ TASK-27. The suite on main (aa9d7b5) on win: 938 passed, 6 failed. Five were new
 - Live check: write a backslash `recipe_dir` into the real config.toml, restart the server, call `qgis_diagnose` (expect `config_file` error, `degraded`) and `qgis_eval` (expect the refusal).
 
 ## Open questions
-- Version: still 1.26.0, with a CHANGELOG `Unreleased` entry, because TASK-26 (JIS mesh) is open in parallel. Bump here to 1.26.1, or ship with TASK-26's release?
+- Version, decided (North, 2026-12-06): no bump in this PR. TASK-27 ships with TASK-26's release. Whoever cuts that release moves the CHANGELOG `Unreleased` entry under the new version heading and bumps `pyproject.toml` and `metadata.txt` together.
 - doc and task numbering: if TASK-26 also writes `doc-8`, whichever PR merges second renumbers its doc.
 - Out of scope, from the security review: the QGIS plugin's TCP port 9877 accepts `execute_code` from any local process, so `allow_python_eval` never guarded that route. It may deserve a line in DESIGN.md or a task. `resolve_endpoint`'s `int(port)` still raises on a non-numeric `port`.
 
@@ -66,4 +66,4 @@ North: review and merge the PR.
 **Status: DONE_WITH_CONCERNS**
 - LOW: no third Codex pass on 52edd18.
 - LOW: not run on macOS.
-- Info: the version bump has been left to North.
+- Info: no version bump here, by decision; it ships with TASK-26's release.
