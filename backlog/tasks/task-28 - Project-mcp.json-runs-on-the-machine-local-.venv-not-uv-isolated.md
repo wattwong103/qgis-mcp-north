@@ -28,6 +28,12 @@ another machine had made. The workspace Dropbox ignore list has had `**/.venv` s
 win, ws and the Mac (North, 2026-12-06), but it only covers new folders. This `.venv` predates it and still synced.
 North chose (2026-12-06) to flag it Dropbox-ignored once, so each machine keeps its own `.venv`, and to drop
 `--isolated`. Supersedes TASK-25's launch command; TASK-25's other fix (the test that ran a real `uv sync`) stays.
+
+Known limits (from review, documented in CLAUDE.md): on Windows a running server locks its files in `.venv`, so a
+session started after a version bump or `uv.lock` change can fail its sync until the other sessions close; and a cold
+`.venv` build can outlast the 30 s connect window, so a new machine builds it in a terminal first. Out of scope:
+gufm's `.mcp.json` still launches this server with `uv run --isolated` and still leaks into the same uv cache; that
+fix belongs in the gufm repo.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria

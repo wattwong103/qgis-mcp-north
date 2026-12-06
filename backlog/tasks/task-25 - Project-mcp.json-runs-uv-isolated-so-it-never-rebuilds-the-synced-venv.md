@@ -19,6 +19,9 @@ Found 2026-12-01 on ws (D:\Dropbox). The repo, `.venv` included, is Dropbox-sync
 rebuilds the `.venv` another machine made. The rebuilt venv then syncs back over it. On ws the synced `.venv` was made on
 AnakinPC (`pyvenv.cfg` home under `C:\Users\north`, uv 0.10.6). gufm's entry for the same server already uses
 `uv run --isolated --frozen --directory ../qgis-mcp-north`, and it connects on ws without touching `.venv`.
+
+Superseded 2026-12-06 by TASK-28 for the launch command: `--isolated` leaked one env per killed session into uv's cache
+until a cached file hit NTFS's hard-link limit. `.venv` is now Dropbox-ignored and `.mcp.json` runs plain `uv run --frozen`.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
