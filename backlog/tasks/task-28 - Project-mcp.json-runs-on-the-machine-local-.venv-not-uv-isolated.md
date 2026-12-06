@@ -14,7 +14,7 @@ ordinal: 28000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Found 2026-12-06 on win (H:\Dropbox). Since TASK-25 the tracked `.mcp.json` ran `uv run --isolated --frozen`. Each
+Found 2026-12-06 on win. Since TASK-25 the tracked `.mcp.json` ran `uv run --isolated --frozen`. Each
 `--isolated` launch builds a throwaway environment in `%LOCALAPPDATA%\uv\cache\builds-v0\.tmpXXXX` by hard-linking
 the cache's package files. uv deletes it only on a clean exit. An MCP client ends the server by killing it, so every
 session leaked one environment: 862 since June (494 of them this server's, from this repo and gufm's entry).
@@ -32,10 +32,10 @@ North chose (2026-12-06) to flag it Dropbox-ignored once, so each machine keeps 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Tracked `.mcp.json` runs `uv run --frozen` with the `install.py` pipeline extras, without `--isolated` or `--no-sync`, and with no machine-specific path or env value
-- [ ] #2 A test fails if `.mcp.json` regains `--isolated`, drops `--frozen`, loses an extra, or gains an absolute path or env value
-- [ ] #3 `H:\Dropbox\qgis-mcp-north\.venv` carries the `com.dropbox.ignored` flag on win (machine step, recorded in the PR and handoff)
-- [ ] #4 The server completes the MCP handshake from the new command, and no `builds-v0/.tmp*` environment is left after it is killed
-- [ ] #5 CLAUDE.md describes the new launch and why `--isolated` was dropped
-- [ ] #6 Checklist: no new pytest failure and no new ruff finding against `main`
+- [x] #1 Tracked `.mcp.json` runs `uv run --frozen` with the `install.py` pipeline extras, without `--isolated` or `--no-sync`, and with no machine-specific path or env value
+- [x] #2 A test fails if `.mcp.json` regains `--isolated`, drops `--frozen`, loses an extra, or gains an absolute path or env value
+- [x] #3 The repo's `.venv` carries the `com.dropbox.ignored` flag on win (machine step, recorded in the PR and handoff)
+- [x] #4 The server completes the MCP handshake from the new command, and no `builds-v0/.tmp*` environment is left after it is killed
+- [x] #5 CLAUDE.md describes the new launch and why `--isolated` was dropped
+- [x] #6 Checklist: no new pytest failure and no new ruff finding against `main`
 <!-- AC:END -->
