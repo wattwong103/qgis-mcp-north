@@ -82,7 +82,7 @@ def test_the_environment_still_decides_over_a_broken_file(fake_executor, cfg, mo
 
     monkeypatch.setenv("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", "0")
     assert server.allow_python_eval() is False
-    # An unknown value is ignored, so the broken file decides: refused.
+    # An unknown value refuses on its own, before the file is read.
     monkeypatch.setenv("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", "yes")
     assert server.allow_python_eval() is False
 
@@ -116,6 +116,81 @@ def test_an_unreadable_file_refuses_eval(fake_executor, cfg, monkeypatch):
     assert fake_executor.calls == []
 
 
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:  # Windows without Developer Mode
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+
+def test_a_directory_at_the_config_path_refuses_eval(fake_executor, cfg):
+    cfg.mkdir()
+    assert server.allow_python_eval() is False
+    with pytest.raises(PythonEvalDisabledError, match="directory"):
+        qgis_eval(code="x = 1")
+    assert server.resolve_transport(None) == ("auto", "default")
+    assert fake_executor.calls == []
+
+
+def test_a_dangling_symlink_refuses_eval(fake_executor, cfg, tmp_path):
+    # The link once pointed at a file that said allow_python_eval = false.
+    _symlink_or_skip(cfg, tmp_path / "gone.toml")
+    assert server.allow_python_eval() is False
+    with pytest.raises(PythonEvalDisabledError, match="link"):
+        qgis_eval(code="x = 1")
+    assert fake_executor.calls == []
+
+
+def test_a_symlink_loop_refuses_eval(cfg, tmp_path):
+    other = tmp_path / "other.toml"
+    _symlink_or_skip(cfg, other)
+    _symlink_or_skip(other, cfg)
+    assert server.allow_python_eval() is False
+    assert server.resolve_transport(None) == ("auto", "default")
+
+
+def test_a_symlink_to_a_good_file_is_read(cfg, tmp_path):
+    real = tmp_path / "real.toml"
+    real.write_text("allow_python_eval = false\ntransport = 'headless'\n", encoding="utf-8")
+    _symlink_or_skip(cfg, real)
+    assert server.allow_python_eval() is False
+    assert server.resolve_transport(None) == ("headless", str(cfg))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "n = " + "9" * 5000,  # ValueError: over the 4300-digit int conversion limit
+        "a = " + "[" * 5000 + "]" * 5000,  # RecursionError inside tomllib
+        "a = " + "{b = " * 3000 + "1" + "}" * 3000,  # RecursionError, inline tables
+    ],
+    ids=["huge-int", "deep-array", "deep-inline-table"],
+)
+def test_parser_errors_that_are_not_toml_decode_errors_fail_closed(fake_executor, cfg, body):
+    cfg.write_text(f"allow_python_eval = false\n{body}\n", encoding="utf-8")
+    assert server.allow_python_eval() is False
+    assert server.resolve_transport(None) == ("auto", "default")
+    assert server.resolve_endpoint() == (DEFAULT_HOST, DEFAULT_PORT)
+    with pytest.raises(PythonEvalDisabledError) as exc:
+        qgis_eval(code="x = 1")
+    assert str(cfg) in str(exc.value)
+    assert fake_executor.calls == []
+
+
+def test_an_oversized_file_is_not_parsed(cfg):
+    cfg.write_text("allow_python_eval = true\n" + "# padding\n" * 200_000, encoding="utf-8")
+    assert server.allow_python_eval() is False
+    assert "larger than" in server.user_config_problem().error
+
+
+def test_a_long_bad_value_is_truncated_in_the_refusal(fake_executor, cfg):
+    cfg.write_text(f"allow_python_eval = '{'x' * 5000}'\n", encoding="utf-8")
+    with pytest.raises(PythonEvalDisabledError) as exc:
+        qgis_eval(code="x = 1")
+    assert len(str(exc.value)) < 1500
+    assert "x" * 5000 not in str(exc.value)
+
+
 def test_a_utf8_byte_order_mark_is_read(cfg):
     # Windows PowerShell 5.1 `Set-Content -Encoding UTF8` writes one.
     cfg.write_bytes(b"\xef\xbb\xbf" + b"transport = 'headless'\nallow_python_eval = true\n")
@@ -136,6 +211,55 @@ def test_a_non_boolean_value_refuses_eval_and_names_it(fake_executor, cfg, toml_
     assert f"allow_python_eval = {named}" in text
     assert "boolean" in text
     assert str(cfg) in text
+    assert fake_executor.calls == []
+
+
+@pytest.mark.parametrize(
+    ("toml_text", "where"),
+    [
+        ("[recipes]\nallow_python_eval = false\n", "[recipes]"),
+        ("[a.b]\nallow_python_eval = true\n", "[a.b]"),  # misplaced true refuses too
+        ("[[profiles]]\nallow_python_eval = false\n", "[profiles]"),
+        ("x = { allow_python_eval = false }\n", "[x]"),
+    ],
+    ids=["table", "dotted-table-true", "array-of-tables", "inline-table"],
+)
+def test_the_eval_key_inside_a_table_refuses_eval(fake_executor, cfg, toml_text, where):
+    # TOML puts every key after a [table] header into that table, so the
+    # top level has no allow_python_eval and the default (on) would apply.
+    cfg.write_text(toml_text, encoding="utf-8")
+    assert server.allow_python_eval() is False
+    with pytest.raises(PythonEvalDisabledError) as exc:
+        qgis_eval(code="x = 1")
+    text = str(exc.value)
+    assert where in text
+    assert "above the first [table]" in text
+    assert str(cfg) in text
+    assert fake_executor.calls == []
+
+
+def test_a_top_level_eval_key_wins_over_a_nested_copy(cfg):
+    cfg.write_text("allow_python_eval = false\n[recipes]\nallow_python_eval = true\n", encoding="utf-8")
+    assert server.allow_python_eval() is False
+
+
+def test_a_very_deep_table_without_the_key_leaves_eval_on(cfg):
+    # tomllib builds this 3000-deep dict without recursing; the key search must not recurse either.
+    cfg.write_text("[" + ".".join(["t"] * 3000) + "]\nx = 1\n", encoding="utf-8")
+    assert server.allow_python_eval() is True
+
+
+def test_recipe_dir_inside_a_table_is_named(fake_executor, cfg, tmp_path):
+    cfg.write_text("[paths]\nrecipe_dir = 'C:/Users/me/recipes'\n", encoding="utf-8")
+    with pytest.raises(InvalidArgumentError) as exc:
+        qgis_recipe(
+            name="tokyo_jgd2011",
+            layer_path="/tmp/wards.gpkg",
+            output_path=str(tmp_path / "out.gpkg"),
+        )
+    text = str(exc.value)
+    assert "[paths]" in text and "above the first [table]" in text
+    assert "until recipe_dir is set" not in text
     assert fake_executor.calls == []
 
 

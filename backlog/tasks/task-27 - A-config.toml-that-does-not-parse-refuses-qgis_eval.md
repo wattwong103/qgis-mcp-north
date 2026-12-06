@@ -39,14 +39,16 @@ as before. A present but non-boolean `allow_python_eval` also refuses eval.
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The three path assertions are OS-neutral (absolute, expected basename, no `~`) and pass on Windows and POSIX
-- [ ] #2 The recipe tests write `recipe_dir` as a TOML literal string, so they pass on Windows
-- [ ] #3 A config.toml with a backslash path in a double-quoted string and `allow_python_eval = false` refuses `qgis_eval` (test written first, failing on main)
-- [ ] #4 A config.toml that cannot be decoded (UTF-16) or read refuses `qgis_eval` and does not raise from the config readers
-- [ ] #5 `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1` still enables eval over a broken file; `=0` still refuses
-- [ ] #6 A present non-boolean `allow_python_eval` refuses `qgis_eval`, and the refusal names the value
-- [ ] #7 The eval refusal, the recipe refusal and `qgis_diagnose` (a `config_file` check, status degraded) name the file, the TOML error with line and column, and the single-quote / forward-slash hint
-- [ ] #8 A UTF-8 BOM no longer breaks the file
-- [ ] #9 docs/DESIGN.md and CLAUDE.md describe the quoting advice and the fail-closed rule where config.toml is described
-- [ ] #10 Checklist: pytest (only the known WinError 32 failure left), ruff 0.16.5 clean, plugin parses at feature_version (3, 9); security-reviewer and a Codex cross-harness review, CRITICAL/HIGH/MEDIUM fixed
+- [x] #1 The three path assertions are OS-neutral (absolute, expected basename, no `~`) and pass on Windows and POSIX
+- [x] #2 The recipe tests write `recipe_dir` as a TOML literal string, so they pass on Windows
+- [x] #3 A config.toml with a backslash path in a double-quoted string and `allow_python_eval = false` refuses `qgis_eval` (test written first, failing on main)
+- [x] #4 A config.toml that cannot be decoded (UTF-16) or read refuses `qgis_eval` and does not raise from the config readers
+- [x] #5 `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1` still enables eval over a broken file; `=0` still refuses
+- [x] #6 A present non-boolean `allow_python_eval` refuses `qgis_eval`, and the refusal names the value
+- [x] #7 The eval refusal, the recipe refusal and `qgis_diagnose` (a `config_file` check, status degraded) name the file, the TOML error with line and column, and the single-quote / forward-slash hint
+- [x] #8 A UTF-8 BOM no longer breaks the file
+- [x] #9 docs/DESIGN.md and CLAUDE.md describe the quoting advice and the fail-closed rule where config.toml is described
+- [x] #10 Checklist: pytest (only the known WinError 32 failure left), ruff 0.16.5 clean, plugin parses at feature_version (3, 9); security-reviewer and a Codex cross-harness review, CRITICAL/HIGH/MEDIUM fixed
+- [x] #11 (review, Codex HIGH) A directory, dangling link, or link loop at the config path refuses eval; only nothing at the path is "no file". (Codex MEDIUM) `ValueError`/`RecursionError` from `tomllib` and a file over 1 MiB are config problems, not crashes
+- [x] #12 (review, security MEDIUM; North chose 2026-12-06) An env value other than `1`/`0` refuses eval; `allow_python_eval` (or `recipe_dir`) inside a `[table]` refuses eval (or is named in the recipe refusal)
 <!-- AC:END -->

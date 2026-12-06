@@ -4710,8 +4710,9 @@ def qgis_eval(
     defaults to true, so this tool stays available. Set the key false, or
     set ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=0``, to refuse it. The
     environment wins over the file. There is no CLI flag. A config.toml that
-    cannot be read or parsed, or a key that is not a TOML boolean, also
-    refuses it; the error names the file and the fix.
+    cannot be read or parsed, a key that is not a TOML boolean or sits inside
+    a [table], or an environment value other than 1 or 0 also refuses it; the
+    error names the cause and the fix.
 
     In plugin transport, executes inside the running QGIS process. In
     headless transport, executes in the standalone PyQGIS subprocess.
@@ -4809,40 +4810,80 @@ class ConfigProblem(BaseModel):
         return f"{self.path} {self.error}. {self.hint}"
 
 
+_CONFIG_MAX_BYTES = 1024 * 1024
+
+
+def _short_repr(value: object, limit: int = 60) -> str:
+    """``repr`` cut to ``limit`` characters, for config values echoed into errors."""
+    text = repr(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def _read_user_config() -> tuple[dict, ConfigProblem | None]:
     """``(data, problem)`` from ``config.toml``.
 
-    A missing file is ``({}, None)``. A file that exists but cannot be read,
-    is not UTF-8, or is not TOML is ``({}, problem)``: callers that only want
-    defaults can ignore ``problem``, but the eval gate must not (TASK-27).
-    A leading UTF-8 byte-order mark is allowed; Windows PowerShell 5.1 writes one.
+    Only nothing at the path (no file, no link) is ``({}, None)``. Anything
+    else that is not a readable UTF-8 TOML file under 1 MiB is ``({}, problem)``:
+    a directory, a dangling or looping link, an unreadable file, UTF-16, a
+    parse error, or a value tomllib cannot build (a 5000-digit integer, deep
+    nesting). Callers that only want defaults can ignore ``problem``; the eval
+    gate must not (TASK-27). A leading UTF-8 byte-order mark is allowed;
+    Windows PowerShell 5.1 writes one.
     """
+    import stat as _stat
     import tomllib
 
     path = config_path()
+
+    def problem(error: str, hint: str) -> tuple[dict, ConfigProblem]:
+        return {}, ConfigProblem(path=str(path), error=error, hint=hint)
+
+    unreadable = "Make it a readable file for this user, or delete it."
     try:
-        if not path.is_file():
-            return {}, None
-        raw = path.read_bytes()
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, None  # nothing at the path, so nothing could have set a key
     except OSError as exc:
-        return {}, ConfigProblem(
-            path=str(path),
-            error=f"cannot be read ({exc})",
-            hint="Make it readable by this user, or delete it.",
+        return problem(f"cannot be read ({exc})", unreadable)
+    try:
+        mode = path.stat().st_mode  # follows a link
+    except OSError as exc:
+        if path.is_symlink():
+            return problem(
+                f"is a link whose target cannot be opened ({exc})",
+                "Point the link at the real file, or delete it.",
+            )
+        return problem(f"cannot be read ({exc})", unreadable)
+    if _stat.S_ISDIR(mode):
+        return problem("is a directory, not a file", unreadable)
+    if not _stat.S_ISREG(mode):
+        return problem("is not a regular file", unreadable)
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(_CONFIG_MAX_BYTES + 1)
+    except OSError as exc:
+        return problem(f"cannot be read ({exc})", unreadable)
+    if len(raw) > _CONFIG_MAX_BYTES:
+        return problem(
+            f"is larger than {_CONFIG_MAX_BYTES // 1024} KiB",
+            "A config.toml holds a few keys; trim it.",
         )
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        return {}, ConfigProblem(
-            path=str(path),
-            error=f"is not UTF-8 text ({exc})",
-            hint="Save it as UTF-8; Notepad's 'Unicode' option writes UTF-16.",
+        return problem(
+            f"is not UTF-8 text ({exc})",
+            "Save it as UTF-8; Notepad's 'Unicode' option writes UTF-16.",
         )
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        return {}, ConfigProblem(
-            path=str(path), error=f"does not parse as TOML ({exc})", hint=_TOML_QUOTING_HINT
+        return problem(f"does not parse as TOML ({exc})", _TOML_QUOTING_HINT)
+    except (ValueError, RecursionError) as exc:
+        # tomllib lets these through: int() past the 4300-digit limit, deep nesting.
+        return problem(
+            f"does not parse as TOML ({type(exc).__name__}: {str(exc)[:200]})",
+            "Remove the very long number or the deeply nested value.",
         )
     return data, None
 
@@ -4891,15 +4932,41 @@ def _config_file_check() -> dict:
     }
 
 
+def _nested_key_table(data: dict, key: str) -> str | None:
+    """``[table.name]`` of the first table below the top level that holds ``key``.
+
+    TOML puts every key after a ``[table]`` header into that table, so a key
+    written there does not apply at the top level. Iterative: tomllib builds
+    a dict thousands of levels deep from a short dotted header.
+    """
+    stack: list[tuple[tuple[str, ...], object]] = [((), data)]
+    while stack:
+        prefix, node = stack.pop()
+        if isinstance(node, list):
+            stack.extend((prefix, item) for item in reversed(node))
+            continue
+        if not isinstance(node, dict):
+            continue
+        if prefix and key in node:
+            return "[" + ".".join(prefix) + "]"
+        stack.extend(((*prefix, str(name)), value) for name, value in reversed(node.items()))
+    return None
+
+
+_TABLE_HINT = "TOML puts every key after a [table] header into that table."
+
+
 def python_eval_refusal() -> tuple[str, str] | None:
     """``(reason, fix)`` when ``qgis_eval`` is refused, None when it may run.
 
-    ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL`` is ``1`` or ``0`` and wins over
-    the file, a broken file included. Any other value is ignored. Then
-    config.toml: a file that exists but cannot be read or parsed refuses eval,
-    because it may hold ``allow_python_eval = false`` (fail closed, TASK-27).
-    A present ``allow_python_eval`` that is not a TOML boolean also refuses.
-    A missing file or a missing key leaves eval on.
+    ``QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL`` wins over the file, a broken file
+    included: ``1`` enables, ``0`` or any other non-blank value refuses (an
+    unknown value used to be ignored, so ``=false`` left eval on). Then
+    config.toml, failing closed (TASK-27): a file that exists but cannot be
+    read or parsed refuses, because it may hold ``allow_python_eval = false``;
+    so does a top-level value that is not a TOML boolean, and a key that sits
+    inside a ``[table]`` instead of the top level. A missing file or a key
+    found nowhere leaves eval on.
     """
     env = os.environ.get(_EVAL_ENV, "").strip()
     if env == "1":
@@ -4910,7 +4977,11 @@ def python_eval_refusal() -> tuple[str, str] | None:
             f"set {_EVAL_ENV}=1 or unset it",
         )
     if env:
-        logger.warning("Unknown %s=%r; ignoring", _EVAL_ENV, env)
+        return (
+            f"{_EVAL_ENV}={_short_repr(env)} is not 1 or 0, and an unrecognised value "
+            "refuses eval.",
+            f"set {_EVAL_ENV}=1 (or 0), or unset it,",
+        )
     data, problem = _read_user_config()
     if problem is not None:
         logger.warning("refusing qgis_eval: %s", problem.sentence())
@@ -4920,7 +4991,14 @@ def python_eval_refusal() -> tuple[str, str] | None:
             f"fix {problem.path} as described, or set {_EVAL_ENV}=1,",
         )
     if "allow_python_eval" not in data:
-        return None
+        table = _nested_key_table(data, "allow_python_eval")
+        if table is None:
+            return None
+        return (
+            f"allow_python_eval is under {table} in {config_path()}, not at the top level, "
+            f"so it does not apply. {_TABLE_HINT}",
+            "move allow_python_eval above the first [table] header,",
+        )
     value = data["allow_python_eval"]
     if value is True:
         return None
@@ -4931,7 +5009,7 @@ def python_eval_refusal() -> tuple[str, str] | None:
             f"(or {_EVAL_ENV}=1)",
         )
     return (
-        f"allow_python_eval = {value!r} in {config_path()} is not a TOML boolean.",
+        f"allow_python_eval = {_short_repr(value)} in {config_path()} is not a TOML boolean.",
         "write allow_python_eval = true or allow_python_eval = false, without quotes,",
     )
 
@@ -4947,9 +5025,10 @@ def recipe_directory():
     ``QGIS_MCP_WORKFLOWS_RECIPE_DIR`` wins over ``recipe_dir`` in config.toml.
     An empty value, ``0``, ``off``, or ``false`` turns the directory off, and so
     do a missing key, ``recipe_dir = false``, and a blank string; then
-    ``off_reason`` is None. A config.toml that cannot be read or parsed, or a
-    ``recipe_dir`` that is not a string, also leaves it off, and ``off_reason``
-    says why. This does not follow ``allow_python_eval``.
+    ``off_reason`` is None. A config.toml that cannot be read or parsed, a
+    ``recipe_dir`` that is not a string, or one inside a ``[table]`` also
+    leaves it off, and ``off_reason`` says why. This does not follow
+    ``allow_python_eval``.
     """
     from pathlib import Path
 
@@ -4963,14 +5042,20 @@ def recipe_directory():
     if problem is not None:
         return None, f"A user recipe directory is off because {problem.sentence()}"
     if "recipe_dir" not in cfg:
-        return None, None
+        table = _nested_key_table(cfg, "recipe_dir")
+        if table is None:
+            return None, None
+        return None, (
+            f"recipe_dir is under {table} in {config_path()}, not at the top level, so the "
+            f"user recipe directory is off. {_TABLE_HINT} Move it above the first [table] header."
+        )
     value = cfg["recipe_dir"]
     if isinstance(value, str):
         return (Path(value.strip()), None) if value.strip() else (None, None)
     if value is False:
         return None, None
     return None, (
-        f"recipe_dir = {value!r} in {config_path()} is not a string, so the user recipe "
+        f"recipe_dir = {_short_repr(value)} in {config_path()} is not a string, so the user recipe "
         "directory is off. Set it to a directory path in single quotes."
     )
 

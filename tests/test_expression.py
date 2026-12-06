@@ -316,10 +316,22 @@ def test_env_overrides_the_config_file(fake_executor, isolated_eval_config, monk
     assert len(fake_executor.calls) == 1
 
 
-def test_unknown_env_falls_through_to_the_file(isolated_eval_config, monkeypatch):
-    isolated_eval_config.write_text("allow_python_eval = false\n", encoding="utf-8")
-    monkeypatch.setenv("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", "yes")
+@pytest.mark.parametrize("value", ["yes", "false", "off", "true", "2"])
+def test_an_unknown_env_value_refuses_eval(fake_executor, isolated_eval_config, monkeypatch, value):
+    # Was "ignored, fall through to the file": QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=false
+    # then left eval on. Only 1 enables; anything else non-empty refuses (TASK-27).
+    isolated_eval_config.write_text("allow_python_eval = true\n", encoding="utf-8")
+    monkeypatch.setenv("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", value)
     assert server.allow_python_eval() is False
+    with pytest.raises(PythonEvalDisabledError, match="not 1 or 0") as exc:
+        qgis_eval(code="x = 1")
+    assert repr(value) in str(exc.value)
+    assert fake_executor.calls == []
+
+
+def test_a_blank_env_value_is_unset(isolated_eval_config, monkeypatch):
+    monkeypatch.setenv("QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL", "  ")
+    assert server.allow_python_eval() is True
 
 
 def test_eval_docstring_names_expression_before_other_tools():

@@ -3,6 +3,33 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Security
+
+- A `config.toml` that exists but cannot be read, is not UTF-8, or does not
+  parse no longer re-enables `qgis_eval`. It used to be dropped whole, so a
+  Windows path in double quotes (`recipe_dir = "C:\Users\..."`, where `\U` is
+  a TOML escape) silently lost `allow_python_eval = false`. Eval now fails
+  closed unless `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1`. The same holds for
+  a directory or a dangling link at the config path, a file over 1 MiB, and
+  values `tomllib` cannot build (a 5000-digit integer, deep nesting). A
+  non-boolean `allow_python_eval` (`"false"` in quotes) and the key written
+  inside a `[table]` are refused too (TASK-27).
+- `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL` set to anything but `1` or `0`
+  (`false`, `off`, `yes`) now refuses `qgis_eval`. It used to be ignored, so
+  `=false` with no key in the file left eval on.
+
+### Fixed
+
+- A UTF-16 `config.toml` no longer raises out of the config readers; a UTF-8
+  byte-order mark is accepted.
+- The eval refusal, the user-recipe refusal, and a new `qgis_diagnose`
+  `config_file` check name the file, the TOML line and column, and the fix:
+  single quotes or forward slashes for Windows paths.
+- Tests pass on Windows: OS-neutral path assertions, and recipe tests write
+  `recipe_dir` as a TOML literal string.
+
 ## v1.26.0 — 2026-11-18 — named recipes
 
 ### Added
