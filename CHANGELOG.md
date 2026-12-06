@@ -3,6 +3,45 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v1.27.0 — 2026-12-06 — JIS mesh cells, log-scale projected panels
+
+### Added
+
+- `qgis_mesh_cells` (TASK-26) writes one polygon per Japan Standard Mesh
+  (JIS X 0410) code in a CSV column, as GeoPackage or GeoJSON.
+  - Level 3 (1 km, 8 digits) or level 4 (500 m, 9 digits), one level per file.
+  - Each cell is the exact rectangle of its code on JGD2011 (EPSG:6668). The
+    key field holds the code text, so `qgis_compose_panels` joins the same CSV
+    back.
+  - Codes are text: `533946113.0`, padded codes and mixed levels are refused
+    with samples. Blank cells and repeats are counted.
+  - The twin decoder `jismesh.py` is pinned in tests to PFLOW `spatial_bin` and
+    GUFM `mobility.vocab`.
+- `qgis_compose_panels(scale="log")`: shared log colour scales with ticks on
+  powers of ten.
+  - Values of 0 or below are drawn as no value and counted per panel
+    (`log_dropped`).
+  - Refused: log with `difference_columns`, `vmin <= 0`, and a group whose
+    values are all 0 or below.
+- `qgis_compose_panels(boundary_paths=...)`: line or polygon files drawn as
+  thin outlines over every panel (`boundary_width_mm`, `boundary_color`), such
+  as the 23 wards, at most 8 files. They never change the frame.
+- `qgis_compose_panels(map_crs=...)`: draw every panel in a chosen CRS. At
+  Tokyo, degrees draw cells about 23% too wide. Under `EPSG:6677` a 500 m cell
+  keeps its ground shape. `extent` and `panel_extents` stay in the zones' CRS.
+  Only `EPSG:n` or `ESRI:n` (or a bare EPSG number) is accepted, so PROJ never
+  reads a grid file or a URL named in the argument.
+- An older plugin that would ignore `boundary_paths` or `map_crs` raises
+  `PluginOutdatedError` instead of drawing the wrong map.
+
+### Fixed
+
+- `qgis_compose_panels(outline_color="transparent")` left white antialiasing
+  seams between adjacent cells. Each cell now gets a stroke of at least 0.1 mm
+  in its own colour.
+- `uv.lock` named the package 1.25.0 while `pyproject.toml` said 1.26.0; both
+  now say 1.27.0.
+
 ## v1.26.0 — 2026-11-18 — named recipes
 
 ### Added

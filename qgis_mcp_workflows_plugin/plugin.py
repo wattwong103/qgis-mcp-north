@@ -134,6 +134,7 @@ from .compat import (
     MSG_WARNING,
     PROCESSING_OPTIONAL,
     PROP_FILL_COLOR,
+    PROP_STROKE_COLOR,
     RASTER_STATS_ALL,
     RENDER_MM,
     RENDER_PIXELS,
@@ -371,6 +372,7 @@ class QgisMCPServer(QObject):
                 "clip": self.clip,
                 "voronoi": self.voronoi,
                 "make_grid": self.make_grid,
+                "mesh_cells": self.mesh_cells,
                 "run_recipe": self.run_recipe,
                 "apply_expression": self.apply_expression,
                 "zonal_stats": self.zonal_stats,
@@ -4391,6 +4393,7 @@ class QgisMCPServer(QObject):
 
     _PANEL_NODATA = "#e0e0e0"
     _PANEL_MIN_MM = 10.0  # smallest panel side worth drawing; below it the layout overlaps
+    _BORDERLESS_MIN_MM = 0.1  # self-coloured stroke under outline_color="transparent": hides fill seams
     _PT_MM = 0.3528  # one typographic point in millimetres
 
     def _panel_layer(self, zones, features, keys, values, ramp, scale, join_field,
@@ -4417,11 +4420,20 @@ class QgisMCPServer(QObject):
             new.append(f)
         mem.dataProvider().addFeatures(new)
         mem.updateExtents()
+        borderless = str(outline_color).strip().lower() in ("transparent", "none")
+        # 0.1 mm is the narrowest self-coloured stroke that left no visible seam on
+        # projected 500 m cells at 300 dpi (probe 2026-12-06: worst channel error 3 of 255).
+        width = max(float(outline_width_mm), self._BORDERLESS_MIN_MM) if borderless else outline_width_mm
         symbol = QgsFillSymbol.createSimple({
-            "color": "#000000", "outline_color": outline_color,
-            "outline_width": str(outline_width_mm), "outline_width_unit": "MM",
+            "color": "#000000", "outline_color": "#000000" if borderless else outline_color,
+            "outline_width": str(width), "outline_width_unit": "MM",
         })
-        symbol.symbolLayer(0).setDataDefinedProperty(PROP_FILL_COLOR, QgsProperty.fromField("_color"))
+        layer = symbol.symbolLayer(0)
+        layer.setDataDefinedProperty(PROP_FILL_COLOR, QgsProperty.fromField("_color"))
+        if borderless:
+            # A stroke in each cell's own colour covers the antialiasing seam two
+            # unstroked neighbours leave on their shared edge (TASK-26).
+            layer.setDataDefinedProperty(PROP_STROKE_COLOR, QgsProperty.fromField("_color"))
         mem.setRenderer(QgsSingleSymbolRenderer(symbol))
         return mem
 
@@ -4537,6 +4549,10 @@ class QgisMCPServer(QObject):
         outline_width_mm=0.05,
         outline_color="#cccccc",
         dpi=300,
+        boundary_paths=None,
+        boundary_width_mm=0.25,
+        boundary_color="#333333",
+        map_crs=None,
         **kwargs,
     ):
         """A print layout of rows x cols map panels on linked colour scales (TASK-22).
@@ -4544,6 +4560,10 @@ class QgisMCPServer(QObject):
         Panels are row-major; ``panels[i] = {"values": {key: value}, "group": g}``.
         Every scale is decided by the caller (``groups[g]``: palette, vmin, vmax,
         ticks, label); this handler colours, lays out and exports.
+        ``boundary_paths`` are drawn as outlines over every panel (TASK-26) and
+        echoed as ``n_boundaries``, so a server can tell this plugin knows them.
+        ``map_crs`` draws every panel in that CRS; ``extent`` and ``extents`` stay
+        in the zones' CRS and are transformed as boxes. It is echoed as ``map_crs``.
         """
         project = QgsProject.instance()
         transient_ids = []
@@ -4576,6 +4596,16 @@ class QgisMCPServer(QObject):
                 project.addMapLayer(layer, False)
                 transient_ids.append(layer.id())
                 layers.append(layer)
+            boundaries = self._boundary_layers(boundary_paths, boundary_width_mm, boundary_color)
+            for boundary in boundaries:
+                project.addMapLayer(boundary, False)
+                transient_ids.append(boundary.id())
+
+            target_crs = self._panel_map_crs(map_crs) if map_crs else zones.crs()
+            to_map = QgsCoordinateTransform(zones.crs(), target_crs, project) if map_crs else None
+
+            def framed(box):
+                return to_map.transformBoundingBox(box) if to_map is not None else box
 
             panel_rects = None
             if extents is not None:
@@ -4585,12 +4615,12 @@ class QgisMCPServer(QObject):
                         "Next: pass one [xmin, ymin, xmax, ymax] per panel"
                     )
                 panel_rects = [
-                    QgsRectangle(float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+                    framed(QgsRectangle(float(box[0]), float(box[1]), float(box[2]), float(box[3])))
                     for box in extents
                 ]
                 rect = panel_rects[0]
             elif extent is not None:
-                rect = QgsRectangle(extent[0], extent[1], extent[2], extent[3])
+                rect = framed(QgsRectangle(extent[0], extent[1], extent[2], extent[3]))
             else:
                 # The zones drawn in any panel (hidden ones leave the frame), plus 2%.
                 rect = None
@@ -4602,6 +4632,7 @@ class QgisMCPServer(QObject):
                             rect.combineExtentWith(layer.extent())
                 if rect is None:
                     rect = QgsRectangle(zones.extent())
+                rect = framed(rect)  # pad 2% in the map CRS, after the transform
                 dx, dy = rect.width() * 0.02, rect.height() * 0.02
                 rect = QgsRectangle(rect.xMinimum() - dx, rect.yMinimum() - dy,
                                     rect.xMaximum() + dx, rect.yMaximum() + dy)
@@ -4641,9 +4672,9 @@ class QgisMCPServer(QObject):
                 layout.addLayoutItem(m)
                 m.attemptMove(QgsLayoutPoint(box[0], box[1], mm))
                 m.attemptResize(QgsLayoutSize(box[2], box[3], mm))
-                m.setLayers([layer])
+                m.setLayers([*boundaries, layer])  # top first: outlines over the coloured zones
                 m.setKeepLayerSet(True)
-                m.setCrs(zones.crs())
+                m.setCrs(target_crs)
                 m.zoomToExtent(panel_rects[i] if panel_rects is not None else rect)
                 items.append(f"panel:{i}")
                 boxes.append([round(v, 3) for v in box])
@@ -4730,6 +4761,10 @@ class QgisMCPServer(QObject):
             }
             if extents is not None:
                 body["extents_applied"] = True
+            if boundary_paths is not None:
+                body["n_boundaries"] = len(boundaries)
+            if map_crs:
+                body["map_crs"] = target_crs.authid() or target_crs.toWkt()
             return body
         finally:
             for tid in transient_ids:
@@ -4737,6 +4772,53 @@ class QgisMCPServer(QObject):
                     project.removeMapLayer(tid)
                 except Exception:
                     pass
+
+    def _panel_map_crs(self, text):
+        """The CRS ``map_crs`` names (TASK-26), or a MAP_CRS error with a hint.
+
+        Only ``EPSG:n`` / ``ESRI:n`` are read: a PROJ string, WKT or path could
+        make PROJ read a grid file or fetch a URL. The server checks this first.
+        """
+        import re
+
+        code = str(text).strip()
+        if re.fullmatch(r"(?i)(EPSG|ESRI):\d{1,7}", code) is None:
+            raise Exception(f"MAP_CRS: {code[:60]!r} is not an authority code. "
+                            "Next: pass an EPSG code such as EPSG:6677")
+        crs = QgsCoordinateReferenceSystem(code.upper())
+        if not crs.isValid():
+            raise Exception(f"MAP_CRS: {code} is not a valid CRS. Next: pass an EPSG code such as EPSG:6677")
+        return crs
+
+    def _boundary_layers(self, boundary_paths, width_mm, color):
+        """Outline-only layers for every panel (TASK-26). They never set the frame.
+
+        Polygons draw their rings with no fill; lines draw as lines. A point
+        layer is refused: boundaries are lines or polygons.
+        """
+        layers = []
+        for index, path in enumerate(boundary_paths or []):
+            layer = QgsVectorLayer(path, f"_boundary_{index}", "ogr")
+            if not layer.isValid():
+                raise Exception(f"BOUNDARY_UNREADABLE: {path}")
+            kind = layer.geometryType()
+            if kind == GEOM_POLYGON:
+                symbol = QgsFillSymbol.createSimple({
+                    "style": "no", "outline_color": color, "outline_width": str(width_mm),
+                    "outline_width_unit": "MM",
+                })
+            elif kind == GEOM_LINE:
+                symbol = QgsLineSymbol.createSimple({
+                    "line_color": color, "line_width": str(width_mm), "line_width_unit": "MM",
+                })
+            else:
+                raise Exception(
+                    f"BOUNDARY_LAYER: {path} is a point layer; boundaries are lines or polygons. "
+                    "Next: pass a line or polygon file in boundary_paths"
+                )
+            layer.setRenderer(QgsSingleSymbolRenderer(symbol))
+            layers.append(layer)
+        return layers
 
     def export_layout(
         self,
@@ -5956,6 +6038,57 @@ class QgisMCPServer(QObject):
             "extent": [float(value) for value in plan["extent"]],
             "grid_extent": [float(value) for value in plan["grid_extent"]],
             "id_field": ID_FIELD,
+        }
+
+    def mesh_cells(self, codes, output_path, id_field="mesh"):
+        """Write one JIS X 0410 cell polygon per code (TASK-26), on JGD2011.
+
+        The server has already refused bad, mixed-level and oversized code
+        lists; this re-checks with the same twin decoder so a direct dispatch
+        cannot write a wrong grid. Does not touch iface or the open project.
+        """
+        from .jismesh import MAX_CELLS, MESH_CRS, cell_bounds, check_codes
+
+        checked = check_codes(list(codes or []))
+        if checked["n_bad"] or checked["level"] is None:
+            raise Exception(
+                "MESH_CODE: codes must be level-3 or level-4 JIS mesh codes of one level, as text, "
+                f"e.g. not {', '.join(checked['bad'][:3]) or 'a mixed list'}. "
+                "Next: call qgis_mesh_cells, which checks the codes first"
+            )
+        if len(checked["codes"]) > MAX_CELLS:
+            raise Exception(f"MESH_TOO_MANY: {len(checked['codes'])} cells; at most {MAX_CELLS}. "
+                            "Next: split the codes into smaller lists")
+        mem = QgsVectorLayer(f"Polygon?crs={MESH_CRS}", "mesh_cells", "memory")
+        if not mem.isValid():
+            raise Exception("WRITE_FAILED: could not create the mesh layer")
+        with contextlib.suppress(Exception):
+            mem.setCrs(QgsCoordinateReferenceSystem(MESH_CRS))
+        provider = mem.dataProvider()
+        if not provider.addAttributes([QgsField(str(id_field), QVariant.String), QgsField("level", QVariant.Int)]):
+            raise Exception("WRITE_FAILED: could not add mesh fields")
+        mem.updateFields()
+        fields = mem.fields()
+        level = checked["level"]
+        features = []
+        boxes = []
+        for code in checked["codes"]:
+            x0, y0, x1, y1 = cell_bounds(code)
+            boxes.append((x0, y0, x1, y1))
+            ring = [QgsPointXY(x0, y0), QgsPointXY(x1, y0), QgsPointXY(x1, y1), QgsPointXY(x0, y1),
+                    QgsPointXY(x0, y0)]
+            feature = QgsFeature(fields)
+            feature.setAttributes([code, level])
+            feature.setGeometry(QgsGeometry.fromPolygonXY([ring]))
+            features.append(feature)
+        path_written = self._write_features(mem, features, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_output": len(features),
+            "level": level,
+            "extent": [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                       max(b[2] for b in boxes), max(b[3] for b in boxes)],
+            "crs": MESH_CRS,
         }
 
     def run_recipe(self, recipe, layer_path, output_path, crs=None, lon_field=None, lat_field=None):

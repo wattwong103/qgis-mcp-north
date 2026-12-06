@@ -216,7 +216,7 @@ INPUT_ARGS = frozenset({
     "points_path", "join_path", "target_path", "overlay_path", "raster_path", "qgz_path", "template_qgz",
     "template_pptx",
 })
-INPUT_LIST_ARGS = frozenset({"trajectory_csvs", "layer_paths", "figure_paths", "basemap_paths"})
+INPUT_LIST_ARGS = frozenset({"trajectory_csvs", "layer_paths", "figure_paths", "basemap_paths", "boundary_paths"})
 OUTPUT_ARGS = frozenset({"output_png", "output_path", "output_csv", "output_dir", "pptx_path"})
 NOT_PATH_ARGS = frozenset({"basemap", "query", "filename_template", "basemap_opacity"})
 # A tool parameter whose name contains one of these must be in one of the sets
@@ -242,6 +242,7 @@ WRITTEN_BY_MODEL: dict[str, Callable[[Any], list[str]]] = {
     "ClipResult": lambda r: [r.output_path],
     "VoronoiResult": lambda r: [r.output_path],
     "GridResult": lambda r: [r.output_path],
+    "MeshCellsResult": lambda r: [r.output_path],
     "ZonalStatsResult": lambda r: [r.output_path],
     "ExpressionResult": lambda r: [r.output_path],
     "RecipeResult": lambda r: [r.output_path],

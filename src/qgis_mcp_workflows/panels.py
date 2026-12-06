@@ -45,13 +45,18 @@ def percentile(values: list[float], p: float) -> float:
 
 
 def group_scales(columns: list[list[float]], rows: int, cols: int, share: str,
-                 vmin: float | None, cap_percentile: float) -> list[GroupScale]:
+                 vmin: float | None, cap_percentile: float, scale: str = "linear") -> list[GroupScale]:
     """One scale per group, in group order.
 
     A group runs from ``vmin`` (default ``min(0, group minimum)``) to the
     ``cap_percentile`` percentile of all its panels' values; it is ``capped``
     when that falls below the group's maximum. A group with no values at all is
     ``empty``: it still gets a flat scale at ``vmin`` so the figure renders.
+
+    Under ``scale="log"`` the columns hold positive values only (the caller
+    filters them with ``split_positive``), ``vmin`` defaults to the group's
+    smallest value, and an empty group's placeholder is 1. Bounds stay in real
+    units; the caller takes log10 before drawing.
     """
     n_groups = {"row": rows, "column": cols}.get(share, 1)
     scales = []
@@ -59,7 +64,12 @@ def group_scales(columns: list[list[float]], rows: int, cols: int, share: str,
         members = tuple(i for i in range(len(columns)) if panel_group(i, rows, cols, share) == group)
         values = [v for i in members for v in columns[i]]
         data_max = max(values) if values else 0.0
-        low = vmin if vmin is not None else min(0.0, min(values) if values else 0.0)
+        if vmin is not None:
+            low = vmin
+        elif scale == "log":
+            low = min(values) if values else 1.0
+        else:
+            low = min(0.0, min(values) if values else 0.0)
         high = percentile(values, cap_percentile) if values else low
         scales.append(GroupScale(vmin=low, vmax=high, data_max=data_max, capped=high < data_max,
                                  panels=members, empty=not values))
@@ -115,10 +125,46 @@ def subtract_columns(left: dict[str, float], right: dict[str, float]) -> dict[st
     return {key: left[key] - right[key] for key in left if key in right}
 
 
+def split_positive(column: dict[str, float]) -> tuple[dict[str, float], int]:
+    """The positive finite values of a panel column, and how many others were dropped (log scale)."""
+    kept = {key: value for key, value in column.items() if math.isfinite(value) and value > 0}
+    return kept, len(column) - len(kept)
+
+
+_CAP_CLEAR = 0.92  # on a capped log bar, a decade tick above this would collide with the "≥" top tick
+_DECADE_EPS = 1e-9
+
+
+def log_ticks(scale: GroupScale, n: int, spec: str) -> list[tuple[float, str]]:
+    """Ticks for a log colour bar: (position 0..1 in log space, label from the real value).
+
+    Powers of ten inside the scale; with fewer than two of them, ``n``
+    log-spaced ticks instead. A capped scale ends on ``≥ vmax`` and drops a
+    decade tick that would sit on top of it.
+    """
+    if scale.vmax == scale.vmin:
+        return _flat_tick(scale, spec)
+    lo, hi = math.log10(scale.vmin), math.log10(scale.vmax)
+    span = hi - lo
+    decades = range(math.ceil(lo - _DECADE_EPS), math.floor(hi + _DECADE_EPS) + 1)
+    out = [(min(1.0, max(0.0, (d - lo) / span)), format(10.0 ** d, spec)) for d in decades]
+    if len(out) < 2:
+        out = [(k / (n - 1), format(10.0 ** (lo + k / (n - 1) * span), spec)) for k in range(n)]
+    if scale.capped:
+        out = [tick for tick in out if tick[0] <= _CAP_CLEAR] + [(1.0, "≥ " + format(scale.vmax, spec))]
+    return out
+
+
+def _flat_tick(scale: GroupScale, spec: str) -> list[tuple[float, str]]:
+    """The one tick of a flat scale; capped (values above it saturate) it reads ``≥ x``."""
+    label = format(scale.vmin, spec)
+    return [(0.0, "≥ " + label if scale.capped else label)]
+
+
 def ticks(scale: GroupScale, n: int, spec: str) -> list[tuple[float, str]]:
     """``n`` evenly spaced (position 0..1, label) pairs; ``≥`` marks a capped top."""
     if scale.vmax == scale.vmin:
-        return [(0.0, format(scale.vmin, spec))]
+        return _flat_tick(scale, spec)
     out = []
     for k in range(n):
         position = k / (n - 1)
