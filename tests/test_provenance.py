@@ -400,3 +400,10 @@ def test_result_summary_flattens_one_level_without_paths():
     summary = provenance.result_summary(result)
     assert summary["join.n_matched"] == 20 and summary["join.n_unmatched"] == 3
     assert "join.csv" not in summary and "join" not in summary
+
+
+def test_boundary_paths_are_recorded_inputs():
+    # TASK-26: every outline file a panel figure draws is an input of that figure.
+    assert "boundary_paths" in provenance.INPUT_LIST_ARGS
+    found = provenance.input_paths({"boundary_paths": [os.path.abspath("wards.gpkg")]})
+    assert [name for name, _ in found] == ["boundary_paths"]

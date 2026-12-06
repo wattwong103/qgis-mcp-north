@@ -15,11 +15,13 @@ from qgis_mcp_workflows import provenance
 from qgis_mcp_workflows.errors import (
     ExecutorError,
     FieldNotFoundError,
+    InputFileNotFoundError,
     InvalidArgumentError,
     JoinError,
+    LayerNotFoundError,
     PluginOutdatedError,
 )
-from qgis_mcp_workflows.panels import group_scales, ticks
+from qgis_mcp_workflows.panels import GroupScale, group_scales, log_ticks, ticks
 from qgis_mcp_workflows.server import qgis_compose_panels
 
 COLUMNS = {"a": [0.1, 0.2], "b": [0.3, 0.4], "c": [1.0, 2.0], "d": [3.0, 8.0]}
@@ -367,3 +369,168 @@ def test_other_plugin_errors_from_get_field_values_pass_through(fake_executor, c
     fake_executor.responses["get_field_values"] = missing_field
     with pytest.raises(ExecutorError, match=r"Field 'zone_id' not found"):
         _call(csv_path, tmp_path)
+
+
+def _log_csv(tmp_path, rows):
+    path = tmp_path / "log.csv"
+    path.write_text("zone_id,a,b\n" + "".join(f"{key},{a},{b}\n" for key, a, b in rows), encoding="utf-8")
+    return str(path)
+
+
+def test_log_scale_dispatches_log10_values_and_reports_real_units(fake_executor, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    csv = _log_csv(tmp_path, [("13101", "0.1", "1.0"), ("13102", "0", "10.0")])
+    result = _call(csv, tmp_path, value_fields=["a", "b"], rows=1, cols=2, scale="log")
+    params = fake_executor.calls[-1][1]
+    assert params["panels"][0]["values"] == pytest.approx({"13101": -1.0})
+    assert params["panels"][1]["values"] == pytest.approx({"13101": 0.0, "13102": 1.0})
+    group = params["groups"][0]
+    assert (group["vmin"], group["vmax"]) == pytest.approx((-1.0, 1.0))
+    scale = GroupScale(vmin=0.1, vmax=10.0, data_max=10.0, capped=False, panels=(0, 1))
+    assert group["ticks"] == [list(t) for t in log_ticks(scale, 5, ".3g")]
+    assert [label for _, label in group["ticks"]] == ["0.1", "1", "10"]
+    assert result.groups[0].scale == "log"
+    assert (result.groups[0].vmin, result.groups[0].vmax) == pytest.approx((0.1, 10.0))
+    assert result.log_dropped == [1, 0]
+
+
+def test_log_refuses_difference_columns_and_nonpositive_vmin(fake_executor, csv_path, tmp_path):
+    with pytest.raises(InvalidArgumentError, match=r"log.*difference.*Next:"):
+        _call(csv_path, tmp_path, value_fields=["a", "b", "c", "e"], difference_columns=["e = a - b"],
+              scale="log")
+    with pytest.raises(InvalidArgumentError, match=r"vmin.*log.*Next:"):
+        _call(csv_path, tmp_path, scale="log", vmin=0)
+    assert _rendered(fake_executor) == []
+
+
+def test_log_refuses_a_group_with_no_positive_value(fake_executor, tmp_path):
+    csv = _log_csv(tmp_path, [("13101", "1.0", "0"), ("13102", "2.0", "0")])
+    with pytest.raises(InvalidArgumentError, match=r"row 1.*no positive.*Next:"):
+        _call(csv, tmp_path, value_fields=["a", "b"], rows=2, cols=1, scale="log")
+    assert _rendered(fake_executor) == []
+
+
+def test_a_panel_without_positive_values_renders_in_a_mixed_log_group(fake_executor, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    csv = _log_csv(tmp_path, [("13101", "1.0", "0"), ("13102", "2.0", "-3")])
+    result = _call(csv, tmp_path, value_fields=["a", "b"], rows=1, cols=2, scale="log")
+    assert fake_executor.calls[-1][1]["panels"][1]["values"] == {}
+    assert result.log_dropped == [0, 2]
+
+
+def _boundary_file(tmp_path, name="wards.gpkg"):
+    path = tmp_path / name
+    path.write_bytes(b"SQLite format 3\x00")
+    return str(path)
+
+
+def test_boundaries_are_dispatched_and_echoed(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "n_boundaries": 1}
+    wards = _boundary_file(tmp_path)
+    _call(csv_path, tmp_path, boundary_paths=[wards], boundary_width_mm=0.5, boundary_color="#111111")
+    params = fake_executor.calls[-1][1]
+    assert params["boundary_paths"] == [os.path.abspath(wards)]
+    assert (params["boundary_width_mm"], params["boundary_color"]) == (0.5, "#111111")
+
+
+def test_boundaries_stay_out_of_a_call_without_them(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    _call(csv_path, tmp_path)
+    assert "boundary_paths" not in fake_executor.calls[-1][1]
+
+
+def test_a_missing_boundary_file_is_refused_before_drawing(fake_executor, csv_path, tmp_path):
+    with pytest.raises(InputFileNotFoundError, match="boundary_paths"):
+        _call(csv_path, tmp_path, boundary_paths=[str(tmp_path / "nope.gpkg")])
+    assert _rendered(fake_executor) == []
+
+
+def test_an_old_plugin_that_ignores_boundaries_is_reported(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    with pytest.raises(PluginOutdatedError):
+        _call(csv_path, tmp_path, boundary_paths=[_boundary_file(tmp_path)])
+
+
+def test_boundary_layer_errors_keep_their_hint(fake_executor, csv_path, tmp_path):
+    wards = _boundary_file(tmp_path)
+
+    def unreadable(params):
+        raise ExecutorError("compose_panels", f"BOUNDARY_UNREADABLE: {params['boundary_paths'][0]}")
+
+    fake_executor.responses["compose_panels"] = unreadable
+    with pytest.raises(LayerNotFoundError, match=r"wards.gpkg"):
+        _call(csv_path, tmp_path, boundary_paths=[wards])
+
+    def points(params):
+        raise ExecutorError("compose_panels", "BOUNDARY_LAYER: x.geojson is a point layer; boundaries are "
+                                              "lines or polygons. Next: pass a line or polygon file")
+
+    fake_executor.responses["compose_panels"] = points
+    with pytest.raises(InvalidArgumentError, match=r"point layer.*Next:"):
+        _call(csv_path, tmp_path, boundary_paths=[wards])
+
+
+def test_map_crs_is_normalised_and_echoed(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "map_crs": p["map_crs"]}
+    result = _call(csv_path, tmp_path, map_crs=6677)
+    assert fake_executor.calls[-1][1]["map_crs"] == "EPSG:6677"
+    assert result.map_crs == "EPSG:6677"
+
+
+def test_map_crs_stays_out_of_a_call_without_it(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    result = _call(csv_path, tmp_path)
+    assert "map_crs" not in fake_executor.calls[-1][1]
+    assert result.map_crs is None
+
+
+def test_an_empty_map_crs_is_refused(fake_executor, csv_path, tmp_path):
+    with pytest.raises(InvalidArgumentError, match=r"map_crs.*Next:"):
+        _call(csv_path, tmp_path, map_crs="  ")
+    assert _rendered(fake_executor) == []
+
+
+def test_an_old_plugin_that_ignores_map_crs_is_reported(fake_executor, csv_path, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    with pytest.raises(PluginOutdatedError):
+        _call(csv_path, tmp_path, map_crs="EPSG:6677")
+
+
+def test_an_invalid_map_crs_keeps_its_hint(fake_executor, csv_path, tmp_path):
+    def invalid(params):
+        raise ExecutorError("compose_panels", "MAP_CRS: EPSG:99999 is not a valid CRS. "
+                                              "Next: pass an EPSG code such as EPSG:6677")
+
+    fake_executor.responses["compose_panels"] = invalid
+    with pytest.raises(InvalidArgumentError, match=r"EPSG:99999.*EPSG:6677.*Next:"):
+        _call(csv_path, tmp_path, map_crs="EPSG:99999")
+
+
+def test_log_counts_non_finite_values_as_dropped(fake_executor, tmp_path):
+    fake_executor.responses["compose_panels"] = _plugin_result
+    csv = _log_csv(tmp_path, [("13101", "0.1", "1.0"), ("13102", "inf", "10.0")])
+    result = _call(csv, tmp_path, value_fields=["a", "b"], rows=1, cols=2, scale="log")
+    assert result.log_dropped == [1, 0]
+
+
+@pytest.mark.parametrize(("given", "sent"), [("6677", "EPSG:6677"), ("epsg:6677", "EPSG:6677"),
+                                             ("ESRI:54030", "ESRI:54030")])
+def test_map_crs_accepts_authority_codes(fake_executor, csv_path, tmp_path, given, sent):
+    fake_executor.responses["compose_panels"] = lambda p: {**_plugin_result(p), "map_crs": p["map_crs"]}
+    _call(csv_path, tmp_path, map_crs=given)
+    assert fake_executor.calls[-1][1]["map_crs"] == sent
+
+
+@pytest.mark.parametrize("given", ["+proj=longlat +nadgrids=https://example.org/g.tif", "EPSG:6677 +x",
+                                   "C:/grids/x.gsb", "PROJCS[\"x\"]", "EPSG:"])
+def test_map_crs_refuses_anything_but_an_authority_code(fake_executor, csv_path, tmp_path, given):
+    with pytest.raises(InvalidArgumentError, match=r"map_crs.*EPSG:6677.*Next:"):
+        _call(csv_path, tmp_path, map_crs=given)
+    assert _rendered(fake_executor) == []
+
+
+def test_too_many_boundary_files_are_refused(fake_executor, csv_path, tmp_path):
+    files = [_boundary_file(tmp_path, f"b{i}.gpkg") for i in range(9)]
+    with pytest.raises(InvalidArgumentError, match=r"boundary_paths.*8.*Next:"):
+        _call(csv_path, tmp_path, boundary_paths=files)
+    assert _rendered(fake_executor) == []

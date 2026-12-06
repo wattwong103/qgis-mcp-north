@@ -161,6 +161,11 @@ except AttributeError:
     PROP_FILL_COLOR = QgsSymbolLayer.PropertyFillColor
 
 try:
+    PROP_STROKE_COLOR = QgsSymbolLayer.Property.StrokeColor
+except AttributeError:
+    PROP_STROKE_COLOR = QgsSymbolLayer.PropertyStrokeColor
+
+try:
     GRADIENT_FROM_RAMP = Qgis.GradientColorSource.ColorRamp
 except AttributeError:
     GRADIENT_FROM_RAMP = QgsGradientFillSymbolLayer.ColorRamp

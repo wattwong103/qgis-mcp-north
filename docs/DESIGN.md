@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **35 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **36 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -102,7 +102,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (35 workflow + 1 escape hatch)
+## 4. Tool surface (36 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -323,6 +323,39 @@ GridResult = {
 ```
 
 Chains into: `qgis_aggregate_to_zones`, `qgis_spatial_join`, `qgis_clip`, `qgis_render_choropleth`.
+
+#### `qgis_mesh_cells(value_csv: str, output_path: str, mesh_field: str = "mesh") → MeshCellsResult`
+
+Write one polygon per Japan Standard Mesh (JIS X 0410) code found in a CSV column (v1.27, TASK-26). It exists because mesh-cell maps were the most common gap in the 2026-10-30 recon, and the first target is PFLOW's sim-vs-GPS 500 m figure. Both PFLOW and GUFM drew cells by hand, since nothing turned a mesh-code column into polygons.
+
+**Codes.** Levels 3 (1 km, 8 digits) and 4 (500 m, 9 digits) are supported, one level per file. The digit ranges are:
+- first-order lat ≥ 30 and lon 22–53;
+- second-order digits 0–7, third-order digits 0–9;
+- quadrant 1–4 (1 SW, 2 SE, 3 NW, 4 NE).
+
+Codes are text. Nothing is trimmed or repaired, so `533946113.0` and ` 533946113` are refused with up to 5 samples and a hint to write codes with `dtype=str`. Blank cells are skipped and counted (`n_blank`). Repeats are written once and counted (`n_duplicate`). A column that mixes 8- and 9-digit codes is refused with the count of each. A column with no code, or more than 250,000 cells, is refused before dispatch.
+
+**Cells.** Each cell is the exact rectangle of its code: 1/120° lat × 1/80° lon for level 3, half of each for level 4, on JGD2011 (EPSG:6668), the datum the standard is defined on. The key field is named like `mesh_field` and holds the code text, so `qgis_compose_panels(zones_path=output_path, join_field=mesh_field)` joins the same CSV back. The second field is `level`.
+
+**Decoder.** The pure-Python decoder `jismesh.py` is kept as twin copies in the server and the plugin, like `grid.py`. Its tests pin it to PFLOW `spatial_bin` and GUFM `mobility.vocab` on nine codes, covering all four quadrants. The plugin re-checks the codes, so a direct dispatch cannot write a wrong grid.
+
+**Output and limits.** The output is `.gpkg` or `.geojson`, never `assets/zones_mesh_l3.gpkg`. Not in scope: counting points into cells (PFLOW counts with `spatial_bin`, and the tool never reads raw GPS), levels other than 3 and 4, and full grids over an extent. Full mode only.
+
+```python
+MeshCellsResult = {
+    "output_path": str,
+    "n_output": int,
+    "level": int,                       # 3 or 4
+    "cell_size_deg": [float, float],    # [dlon, dlat]
+    "extent": [float, float, float, float],  # lon/lat of the cells written
+    "crs": str,                         # "EPSG:6668"
+    "id_field": str,                    # = mesh_field
+    "n_blank": int,
+    "n_duplicate": int,
+}
+```
+
+Chains into: `qgis_compose_panels`, `qgis_render_choropleth`, `qgis_clip`, `qgis_aggregate_to_zones`.
 
 ### Styling (2)
 
@@ -862,8 +895,51 @@ panels would be under 10 mm after titles, labels and bars fails with
 grey (`unmatched="nodata"`). Panel layers take the zones' CRS object itself, so a
 custom `.prj` with no EPSG code stays in place.
 
-Full mode only, like `qgis_export_session`. Not in scope: mesh grids (next),
-values computed from points, inset panels.
+Full mode only, like `qgis_export_session`. Not in scope: values computed from
+points, inset panels.
+
+**v1.27 additions (TASK-26).** These were added for PFLOW's BigData 2026
+sim-vs-GPS 500 m figure. The cells come from `qgis_mesh_cells`.
+
+- **`scale="log"`** colours on a log10 scale shared like the linear one.
+  - Values of 0 or below, or not finite, count as no value: grey under
+    `nodata`, hidden under `hide`. `log_dropped` counts them per panel; blank
+    cells are not counted.
+  - `vmin` defaults to the group's smallest positive value, and an explicit
+    `vmin` must be above 0. The cap percentile is taken on the positive values.
+  - The server sends log10 values and bounds, so the plugin's linear colour
+    mapping draws the log scale unchanged. `PanelGroup` keeps real units and
+    reports `scale`.
+  - Ticks fall on powers of ten inside the scale, or are log-spaced when fewer
+    than two decades fit. A capped bar ends on `≥ x` and drops a decade tick
+    above 0.92 of the bar.
+  - Refused: log with `difference_columns`, a non-positive `vmin`, and a group
+    whose values were all 0 or below. A group with no values at all still
+    renders and is flagged `empty`.
+- **`boundary_paths`** (with `boundary_width_mm` = 0.25 and `boundary_color` =
+  `#333333`) draws line or polygon files as outline-only layers above every
+  panel, for example the 23 wards.
+  - They never change the frame. At most 8 files.
+  - A missing file is refused before drawing, an unreadable layer raises
+    `LayerNotFoundError`, and a point layer raises `InvalidArgumentError`.
+  - Provenance records each file (`INPUT_LIST_ARGS`).
+- **`map_crs`** draws every panel in a chosen CRS. At Tokyo, degrees draw
+  everything about 23% too wide (1/cos 35.7°). Under `EPSG:6677` (JGD2011 /
+  Japan Plane Rectangular IX), a 500 m cell keeps its ground shape: 1.22:1
+  instead of 1.5:1.
+  - `extent` and `panel_extents` stay in the zones' CRS and are transformed as
+    boxes. The default frame is transformed, then padded 2% in the map CRS.
+  - Only `EPSG:n` or `ESRI:n` (or a bare EPSG number) is accepted, on both the
+    server and the plugin. A PROJ string, WKT or path could make PROJ read a
+    grid file or fetch a URL. Unset, panels draw in the zones' CRS as before.
+- **Borderless cells:** `outline_color="transparent"` gives each cell a
+  stroke of at least 0.1 mm in its own colour. Unstroked neighbours left white
+  antialiasing seams on projected 500 m cells (worst channel error 71 of 255 at
+  300 dpi); with the stroke the worst error was 3. The stroke grows the drawn
+  area's outer edge by 0.05 mm.
+- **Old plugins:** the plugin echoes `n_boundaries` and `map_crs`, so an older
+  plugin that would swallow them raises `PluginOutdatedError`, as
+  `panel_extents` already did.
 
 ---
 
@@ -962,6 +1038,11 @@ If a v1 user needs any of these, the answer is: install upstream alongside, or w
 **v1.25 — fishnet polygons.** ✅ `qgis_make_grid` writes square polygons of `cell_m` metres over an extent, in a projected CRS whose map units are metres. Cells align to the CRS origin, so the same `crs` and `cell_m` share `cell_id`. The file is a GeoPackage or GeoJSON another tool can join. `assets/zones_mesh_l3.gpkg` is unchanged. JIS L3 stays `scripts/build_gufm_zones.py`. Full mode only. No Processing. Named recipes are not this release.
 
 **v1.26 — named recipes.** ✅ `qgis_recipe` writes a file from `reproject`, `centroids`, `explode`, `points_from_xy`, or `extent`. A user recipe directory stays off unless `recipe_dir` is set. A user recipe is JSON that pins a built-in, not Python. Those calls are left out of a replay unless `trust_foreign=True`. No Python sandbox. `qgis_eval` stays available while `allow_python_eval` is true. Full mode only.
+
+**v1.27 — JIS mesh cells and log-scale projected panels.** ✅ TASK-26.
+- `qgis_mesh_cells` writes one exact JIS X 0410 cell per level-3 or level-4 code in a CSV column, on EPSG:6668, with the code text as key. Its twin decoder `jismesh.py` is pinned to PFLOW `spatial_bin` and GUFM `mobility.vocab`.
+- `qgis_compose_panels` gains `scale="log"`, `boundary_paths` and `map_crs`, for PFLOW's BigData 2026 sim-vs-GPS 500 m figure.
+- The real figure needs a PFLOW script that writes the share CSV; that is a separate task.
 
 ---
 

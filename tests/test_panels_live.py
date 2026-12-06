@@ -382,3 +382,173 @@ def test_a_group_left_without_values_still_renders(server_on, tmp_path):
     assert [g.empty for g in res.groups] == [True, False]
     assert res.items.count("tick:0") == 1  # a flat scale has one tick
 
+
+
+def test_log_scale_puts_a_decade_midpoint_at_the_middle_colour(server_on, headless, zones, tmp_path):
+    # One shared group from 1 to 100 on a log scale: 10 sits exactly in the middle.
+    shares = tmp_path / "log.csv"
+    shares.write_text("zone_id,p0,p1\nA,10,1\nB,,100\n", encoding="utf-8")
+    out = tmp_path / "log.png"
+    res = server_on.qgis_compose_panels(
+        zones_path=zones, value_csv=str(shares), value_fields=["p0", "p1"], rows=1, cols=2,
+        output_path=str(out), share_scale="row", scale="log", palettes=["Reds"], extent=A_BBOX,
+        dpi=DPI, width_mm=120.0, height_mm=70.0)
+    assert (res.groups[0].vmin, res.groups[0].vmax) == (1.0, 100.0)
+    assert _centre(headless, out, res.panel_boxes_mm[0]) == _expected(headless, "Reds", 0.5)
+
+
+PIXEL = r'''
+from qgis.PyQt.QtGui import QImage
+img = QImage(PNG)
+result = img.pixelColor(int(X / 25.4 * PDPI), int(Y / 25.4 * PDPI)).name()
+'''
+
+
+def _pixel(headless, png, x_mm, y_mm, dpi=DPI):
+    return _run(headless, PIXEL, PNG=str(png), X=x_mm, Y=y_mm, PDPI=dpi)
+
+
+def _geojson(path, geometry):
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": "b"}, "geometry": geometry}]}), encoding="utf-8")
+    return str(path)
+
+
+def test_boundary_outline_is_drawn_over_the_panel_without_moving_the_frame(headless, zones, tmp_path):
+    # Its left edge runs along x = 139.05, A's centre line; it reaches far past A.
+    ring = [[139.05, 34.0], [141.0, 34.0], [141.0, 36.0], [139.05, 36.0], [139.05, 34.0]]
+    boundary = _geojson(tmp_path / "boundary.geojson", {"type": "Polygon", "coordinates": [ring]})
+    out = tmp_path / "boundary.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], extent=None,
+                   boundary_paths=[boundary], boundary_width_mm=1.5, boundary_color="#333333")
+    assert res["n_boundaries"] == 1
+    box = res["panel_boxes_mm"][0]
+    assert _centre(headless, out, box) == "#333333"
+    # A quarter in from the left is A's fill: the frame is still A, not the large boundary.
+    assert _pixel(headless, out, box[0] + 0.25 * box[2], box[1] + box[3] / 2) == _expected(headless, "Reds", 1.0)
+
+
+def test_a_point_boundary_file_is_refused(headless, zones, tmp_path):
+    points = _geojson(tmp_path / "points.geojson", {"type": "Point", "coordinates": [139.05, 35.05]})
+    with pytest.raises(ExecutorError, match=r"BOUNDARY_LAYER.*point.*Next:"):
+        _compose(headless, zones, tmp_path / "p.png", [{"values": {"A": 1.0}, "group": 0}], [_group()],
+                 boundary_paths=[points])
+
+
+@pytest.mark.parametrize(("outline", "fill_inside"), [("transparent", True), ("#000000", False)])
+def test_transparent_outline_leaves_cells_borderless(headless, zones, tmp_path, outline, fill_inside):
+    frame = [138.95, 34.95, 139.15, 35.15]
+    out = tmp_path / f"edge_{outline.strip('#')}.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], extent=frame,
+                   outline_color=outline, outline_width_mm=1.0, dpi=150)
+    x, y, w, h = res["panel_boxes_mm"][0]
+    scale = min(w / 0.2, h / 0.2)                       # mm per degree, the frame fitted into the panel
+    left = x + (w - 0.2 * scale) / 2                     # where the frame starts on the page
+    edge = left + (139.0 - frame[0]) * scale             # A's left edge
+    colour = _pixel(headless, out, edge + 0.4, y + h / 2, dpi=150)
+    assert (colour == _expected(headless, "Reds", 1.0)) is fill_inside
+
+
+ASPECT = r'''
+from qgis.PyQt.QtGui import QColor, QImage
+img = QImage(PNG)
+x0, y0 = int(BOX[0] / 25.4 * PDPI), int(BOX[1] / 25.4 * PDPI)
+x1, y1 = int((BOX[0] + BOX[2]) / 25.4 * PDPI), int((BOX[1] + BOX[3]) / 25.4 * PDPI)
+want = QColor(FILL)
+xs, ys = [], []
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        c = img.pixelColor(x, y)
+        if abs(c.red() - want.red()) < 8 and abs(c.green() - want.green()) < 8 and abs(c.blue() - want.blue()) < 8:
+            xs.append(x)
+            ys.append(y)
+result = (max(xs) - min(xs) + 1) / (max(ys) - min(ys) + 1) if xs else None
+'''
+
+
+def _cell_zone(tmp_path):
+    from qgis_mcp_workflows.jismesh import cell_bounds
+
+    x0, y0, x1, y1 = cell_bounds("533946113")
+    ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+    path = tmp_path / "cell.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"zone_id": "C"},
+         "geometry": {"type": "Polygon", "coordinates": [ring]}}]}), encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize(("map_crs", "ratio"), [("EPSG:6677", 1.2235), (None, 1.5)])
+def test_map_crs_keeps_a_500m_cell_true_to_shape(headless, tmp_path, map_crs, ratio):
+    # Ground truth 2026-12-06: 565.78 m x 462.30 m, ratio 1.2238 (pyproj Geod GRS80);
+    # drawn in degrees the cell is 1/160 x 1/240, ratio 1.5.
+    out = tmp_path / f"cell_{map_crs or 'zones'}.png"
+    extra = {"map_crs": map_crs} if map_crs else {}
+    res = _compose(headless, _cell_zone(tmp_path), out, [{"values": {"C": 1.0}, "group": 0}], [_group()],
+                   extent=None, outline_color="transparent", dpi=150, **extra)
+    fill = _expected(headless, "Reds", 1.0)
+    got = _run(headless, ASPECT, PNG=str(out), BOX=res["panel_boxes_mm"][0], PDPI=150, FILL=fill)
+    assert got == pytest.approx(ratio, rel=0.02)
+    if map_crs:
+        assert res["map_crs"] == "EPSG:6677"
+
+
+def test_extent_in_the_zones_crs_still_frames_the_zone_under_map_crs(headless, zones, tmp_path):
+    out = tmp_path / "framed.png"
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}], [_group()], map_crs="EPSG:6677")
+    assert _centre(headless, out, res["panel_boxes_mm"][0]) == _expected(headless, "Reds", 1.0)
+
+
+def test_panel_extents_are_transformed_under_map_crs(headless, zones, tmp_path):
+    out = tmp_path / "two_frames.png"
+    b_bbox = [139.5, 35.0, 139.6, 35.1]
+    res = _compose(headless, zones, out, [{"values": {"A": 1.0}, "group": 0}, {"values": {"B": 1.0}, "group": 0}],
+                   [_group()], cols=2, extent=None, extents=[A_BBOX, b_bbox], map_crs="EPSG:6677")
+    fill = _expected(headless, "Reds", 1.0)
+    assert [_centre(headless, out, box) for box in res["panel_boxes_mm"]] == [fill, fill]
+
+
+def test_the_plugin_refuses_a_proj_string_map_crs(headless, zones, tmp_path):
+    with pytest.raises(ExecutorError, match=r"MAP_CRS.*Next:"):
+        _compose(headless, zones, tmp_path / "proj.png", [{"values": {"A": 1.0}, "group": 0}], [_group()],
+                 map_crs="+proj=longlat +datum=WGS84")
+
+
+SEAMS = r'''
+from qgis.PyQt.QtGui import QColor, QImage
+img = QImage(PNG)
+want = QColor(FILL)
+x0 = int((BOX[0] + BOX[2] * 0.3) / 25.4 * PDPI)
+x1 = int((BOX[0] + BOX[2] * 0.7) / 25.4 * PDPI)
+y0 = int((BOX[1] + BOX[3] * 0.3) / 25.4 * PDPI)
+y1 = int((BOX[1] + BOX[3] * 0.7) / 25.4 * PDPI)
+worst = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        c = img.pixelColor(x, y)
+        worst = max(worst, abs(c.red() - want.red()), abs(c.green() - want.green()), abs(c.blue() - want.blue()))
+result = worst
+'''
+
+
+def test_transparent_outline_hides_seams_between_adjacent_cells(headless, tmp_path):
+    # Probe 2026-12-06: an 8 x 8 block of same-colour 500 m cells drawn in EPSG:6677 at 300 dpi showed
+    # white antialiasing seams (worst channel error 71 of 255) when unstroked; 3 with the fix.
+    from qgis_mcp_workflows.jismesh import cell_bounds
+
+    codes = [f"533946{r}{w}{q}" for r in range(4) for w in range(4) for q in "1234"]
+    features = []
+    for i, code in enumerate(codes):
+        x0, y0, x1, y1 = cell_bounds(code)
+        features.append({"type": "Feature", "properties": {"zone_id": f"c{i}"},
+                         "geometry": {"type": "Polygon",
+                                      "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]}})
+    zones = tmp_path / "block.geojson"
+    zones.write_text(json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf-8")
+    out = tmp_path / "block.png"
+    res = _compose(headless, str(zones), out, [{"values": {f"c{i}": 1.0 for i in range(len(codes))}, "group": 0}],
+                   [_group()], extent=None, outline_color="transparent", dpi=300, width_mm=60.0, height_mm=40.0,
+                   map_crs="EPSG:6677")
+    fill = _expected(headless, "Reds", 1.0)
+    worst = _run(headless, SEAMS, PNG=str(out), BOX=res["panel_boxes_mm"][0], PDPI=300, FILL=fill)
+    assert worst <= 5
