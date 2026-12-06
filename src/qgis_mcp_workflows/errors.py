@@ -477,16 +477,26 @@ class RecipeEmptyError(QgisMcpWorkflowsError):
 
 
 class PythonEvalDisabledError(QgisMcpWorkflowsError):
-    """qgis_eval was called while allow_python_eval is false."""
+    """qgis_eval was refused: the flag is false, or config.toml could not be used.
 
-    def __init__(self) -> None:
+    ``reason`` is one or more sentences; ``fix`` completes "or <fix> and retry
+    qgis_eval". The defaults are the plain ``allow_python_eval = false`` case.
+    """
+
+    def __init__(
+        self,
+        reason: str = "allow_python_eval is false.",
+        fix: str = (
+            "set allow_python_eval = true in ~/.config/qgis-mcp-workflows/config.toml "
+            "(or QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1)"
+        ),
+    ) -> None:
         super().__init__(
-            "qgis_eval is off because allow_python_eval is false. "
+            f"qgis_eval is off because {reason} "
             "A calculated column or a filter is qgis_expression "
             "(layer_path, output_path, expression=..., field_name=..., filter=...). "
             "A reproject, centroids, exploding parts, points from lon/lat, or an extent "
             "polygon is qgis_recipe. "
-            "Next: call qgis_expression or qgis_recipe, or set allow_python_eval = true in "
-            "~/.config/qgis-mcp-workflows/config.toml "
-            "(or QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL=1) and retry qgis_eval."
+            f"Next: call qgis_expression or qgis_recipe, or {fix} and retry qgis_eval."
         )
+        self.reason = reason
