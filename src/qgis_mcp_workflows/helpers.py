@@ -41,6 +41,21 @@ RECV_CHUNK_SIZE = 65536  # bytes per recv/recv_into call
 MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB — plugin-side buffer/message limit
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
 
+
+
+def render_deadline(call_seconds: float) -> float:
+    """Seconds a render in a call of ``call_seconds`` may take (TASK-34).
+
+    Sent to the plugin as ``deadline_s``. It ends before the transport gives up
+    (the plugin socket's timeout, the headless watchdog), so QGIS cancels the
+    render and answers with a typed error while it still can, and a headless
+    runner keeps its project. The margin is 15 % of the call, at least 2 s and
+    at most 10 s.
+    """
+    margin = min(10.0, max(2.0, 0.15 * call_seconds))
+    return max(1.0, call_seconds - margin)
+
+
 # Sekimoto-lab widescreen (matches 21_decks/_templates/Seki_Lab_Template_latest.pptx)
 SEKILAB_SLIDE_WIDTH = 18288000
 SEKILAB_SLIDE_HEIGHT = 10287000

@@ -58,13 +58,15 @@ import threading
 from typing import ClassVar
 
 from qgis_mcp_workflows.errors import (
+    RENDER_DEADLINE_MARKER,
     ExecutorError,
     HeadlessTimeoutError,
     HeadlessUnavailableError,
     InvalidArgumentError,
     LayerNotFoundError,
+    RenderTimeoutError,
 )
-from qgis_mcp_workflows.helpers import HEADER_STRUCT, TIMEOUT_DEFAULT
+from qgis_mcp_workflows.helpers import HEADER_STRUCT, TIMEOUT_DEFAULT, render_deadline
 
 TIMEOUT_ENV_VAR = "QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT"
 # initQgis plus the plugin import. A cold first start on Windows can take tens of
@@ -401,9 +403,12 @@ class HeadlessExecutor:
         with self._lock:
             seconds = deadline_from_env(timeout or TIMEOUT_DEFAULT)
             proc = self._ensure_proc()  # a spawn has its own deadline, outside this one
-            response, expired = self._read_within(
-                proc, seconds, {"type": command, "params": params or {}}
-            )
+            request: dict = {"type": command, "params": params or {}}
+            if seconds is not None:
+                # TASK-34: QGIS cancels a render before the watchdog, so the
+                # runner and its project usually survive a slow render.
+                request["deadline_s"] = render_deadline(seconds)
+            response, expired = self._read_within(proc, seconds, request)
             if expired:
                 self._reap(proc)
                 self._proc = None
@@ -470,6 +475,8 @@ def _bundle_contents_dir(launcher: str) -> str | None:
 
 def _map_error(command: str, message: str) -> Exception:
     """Heuristic: runner error strings → typed exceptions."""
+    if RENDER_DEADLINE_MARKER in message:
+        return RenderTimeoutError(command, message)
     lowered = message.lower()
     if "not found" in lowered and ("layer" in lowered or "path" in lowered or "file" in lowered):
         return LayerNotFoundError(message)

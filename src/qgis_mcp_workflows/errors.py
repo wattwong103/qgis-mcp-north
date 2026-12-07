@@ -207,6 +207,28 @@ class HeadlessTimeoutError(QgisMcpWorkflowsError):
         self.seconds = seconds
 
 
+# The plugin's ``RenderDeadlineError`` message starts with this text
+# (``qgis_mcp_workflows_plugin/plugin.py``, which cannot import this module).
+RENDER_DEADLINE_MARKER = "Render cancelled at its deadline"
+
+
+class RenderTimeoutError(QgisMcpWorkflowsError):
+    """QGIS cancelled a map render at the call's deadline (TASK-34).
+
+    Unlike ``HeadlessTimeoutError``, QGIS keeps running: the loaded project and
+    layers stay, and nothing was written for the cancelled render.
+    """
+
+    def __init__(self, command: str, detail: str) -> None:
+        # The plugin's text carries its own Next:; keep one.
+        self.detail = detail.split(" Next:")[0].rstrip(". ")
+        super().__init__(
+            f"{self.detail} ({command!r}). QGIS is still running with the same project. "
+            f"Next: draw less (fewer layers or features, labels off, a smaller size or dpi), then retry."
+        )
+        self.command = command
+
+
 class TransportUnavailableError(QgisMcpWorkflowsError):
     """``transport=auto`` found neither the plugin socket nor a headless launcher.
 

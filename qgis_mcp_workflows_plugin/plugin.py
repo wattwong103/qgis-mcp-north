@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import sys
+import time
 import traceback
 from collections import deque
 from datetime import datetime, timezone
@@ -81,6 +82,7 @@ from qgis.PyQt.QtCore import (
     QBuffer,
     QByteArray,
     QCoreApplication,
+    QEventLoop,
     QObject,
     QSize,
     QSizeF,
@@ -158,6 +160,16 @@ _MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB
 _HEADER_STRUCT = struct.Struct(">I")
 
 
+# TASK-34: the server sends ``deadline_s`` with a command. A map render still
+# running then is cancelled, and the error starts with this text, which the
+# server turns into RenderTimeoutError (``errors.RENDER_DEADLINE_MARKER``).
+RENDER_DEADLINE_MARKER = "Render cancelled at its deadline"
+
+
+class RenderDeadlineError(Exception):
+    """A map render was cancelled at its command's deadline (TASK-34)."""
+
+
 class QgisMCPServer(QObject):
     """Server class to handle socket connections and execute QGIS commands"""
 
@@ -174,6 +186,10 @@ class QgisMCPServer(QObject):
         self.clients: dict[socket.socket, bytes] = {}
         self.timer = None
         self._message_log = deque(maxlen=1000)
+        # TASK-34: when the running command's render must end (time.monotonic()),
+        # and whether a command is running, so none starts inside another.
+        self._command_deadline = None
+        self._in_command = False
 
     def start(self):
         """Start the server"""
@@ -246,6 +262,11 @@ class QgisMCPServer(QObject):
         """Process server operations (called by timer)"""
         if not self.running:
             return
+        # TASK-34: a render waits in a local event loop. Qt does not deliver
+        # this timer again while this slot runs (checked on Qt 5), so this is a
+        # second line for any other path in. Queued bytes wait in the socket.
+        if self._in_command:
+            return
 
         try:
             # Accept new connections (loop until no pending or at capacity)
@@ -311,6 +332,13 @@ class QgisMCPServer(QObject):
 
     def execute_command(self, command):
         """Execute a command"""
+        if self._in_command:
+            return {
+                "status": "error",
+                "message": "Busy: another command is still running in QGIS. Retry when it ends.",
+            }
+        self._in_command = True
+        self._command_deadline = self._deadline_from(command)
         try:
             cmd_type = command.get("type")
             params = command.get("params", {})
@@ -435,6 +463,63 @@ class QgisMCPServer(QObject):
         except Exception as e:
             QgsMessageLog.logMessage(f"Error executing command: {e!s}", self.LOG_TAG, MSG_CRITICAL)
             return {"status": "error", "message": str(e)}
+        finally:
+            self._in_command = False
+            self._command_deadline = None
+
+    @staticmethod
+    def _deadline_from(command):
+        """``time.monotonic()`` by which a render in this command must end, or None.
+
+        Servers before TASK-34 send no ``deadline_s``: renders then wait as before.
+        """
+        seconds = command.get("deadline_s") if isinstance(command, dict) else None
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
+            return None
+        return time.monotonic() + float(seconds)
+
+    def _wait_for_render(self, job):
+        """Wait for a started ``QgsMapRendererParallelJob`` until the command's deadline.
+
+        Without a deadline this is ``job.waitForFinished()``. With one, the wait
+        runs in a local event loop that a single-shot timer ends; the job is then
+        cancelled and ``RenderDeadlineError`` raised, so the partial image is
+        never saved. ``process_server`` returns at once while this loop runs.
+        """
+        deadline = self._command_deadline
+        if deadline is None:
+            job.waitForFinished()
+            return
+        remaining = deadline - time.monotonic()
+        expired = remaining <= 0
+        if not expired and job.isActive():
+            loop = QEventLoop()
+            timer = QTimer()
+            timer.setSingleShot(True)
+            state = {"expired": False}
+
+            def _expire():
+                state["expired"] = True
+                loop.quit()
+
+            timer.timeout.connect(_expire)
+            job.finished.connect(loop.quit)
+            timer.start(max(1, int(remaining * 1000)))
+            run = getattr(loop, "exec", None) or loop.exec_  # PyQt6 has exec() only
+            if job.isActive():  # finished is delivered through this loop, so none is missed
+                run()
+            timer.stop()
+            with contextlib.suppress(TypeError, RuntimeError):
+                job.finished.disconnect(loop.quit)
+            expired = state["expired"] and job.isActive()
+        if expired:
+            # Blocking, but the workers stop at their next check of the flag.
+            job.cancel()
+            raise RenderDeadlineError(
+                f"{RENDER_DEADLINE_MARKER}: the map was still drawing when the call's time ran out, "
+                f"so it was stopped and nothing was written. "
+                f"Next: draw less (fewer layers or features, labels off, a smaller size or dpi), then retry."
+            )
 
     # -----------------------------------------------------------------------
     # Command handlers
@@ -1148,7 +1233,7 @@ class QgisMCPServer(QObject):
 
             render = QgsMapRendererParallelJob(ms)
             render.start()
-            render.waitForFinished()
+            self._wait_for_render(render)
 
             img = render.renderedImage()
 
@@ -1222,7 +1307,7 @@ class QgisMCPServer(QObject):
 
         render = QgsMapRendererParallelJob(ms)
         render.start()
-        render.waitForFinished()
+        self._wait_for_render(render)
         img = render.renderedImage()
         self._save_map_image(img, output_png, ms, kwargs)
 
@@ -1502,7 +1587,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -2501,7 +2586,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             legend_items = []
@@ -2685,7 +2770,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -3109,7 +3194,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -3321,7 +3406,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -3488,7 +3573,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -3692,7 +3777,7 @@ class QgisMCPServer(QObject):
 
             job = QgsMapRendererParallelJob(ms)
             job.start()
-            job.waitForFinished()
+            self._wait_for_render(job)
             img = job.renderedImage()
             attr = basemap_spec.get("attribution") if basemap_spec else None
             self._save_map_image(img, output_png, ms, kwargs, attr)
@@ -7060,7 +7145,8 @@ class QgisMCPServer(QObject):
         render_layers = self._visible_layers(project, target)
 
         try:
-            for value in values:
+            values = list(values)
+            for index, value in enumerate(values):
                 # SQL-style literal: OGR subset strings are SQL, where
                 # quotedValue's expression escaping (doubled backslashes) breaks.
                 literal = "'" + str(value).replace("'", "''") + "'"
@@ -7117,7 +7203,7 @@ class QgisMCPServer(QObject):
 
                         job = QgsMapRendererParallelJob(ms)
                         job.start()
-                        job.waitForFinished()
+                        self._wait_for_render(job)
                         img = job.renderedImage()
                         if not img.save(out_path):
                             errors.append({"value": str(value), "error": "Image save failed"})
@@ -7133,6 +7219,13 @@ class QgisMCPServer(QObject):
                             ],
                         }
                     )
+                except RenderDeadlineError as err:
+                    # TASK-34: the call's time is spent. Report what was drawn
+                    # and every value left, instead of failing each in turn.
+                    errors.append({"value": str(value), "error": str(err)})
+                    for rest in values[index + 1:]:
+                        errors.append({"value": str(rest), "error": "Not rendered: the call's time ran out."})
+                    break
                 except Exception as err:
                     errors.append({"value": str(value), "error": str(err)})
         finally:
