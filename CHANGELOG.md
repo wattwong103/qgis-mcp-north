@@ -3,7 +3,30 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## v1.28.0 — 2026-12-07 — deadlines, scaled previews, open-project snapshot
+
+From the Mapsuke 1.6.2 review (TASK-29, `docs/mapsuke-evaluation.md`).
+
+### Added
+
+- `qgis_project_inspect` (TASK-35): the project already open, in one
+  read-only call. Layers in Layers-panel order with id, type, provider,
+  redacted source, CRS, validity and visibility; vector geometry, feature and
+  selection counts and fields; layouts with page counts and atlas state; map
+  themes; the canvas view in plugin transport. Caps (`max_layers` 50,
+  `max_fields` 30) are reported. Compound: `qgis_inspect(kind="open_project")`.
+- Map renders end at the call's deadline (TASK-34). Both transports send
+  `deadline_s`; the plugin cancels a render still drawing, saves nothing, and
+  the server raises `RenderTimeoutError` while QGIS keeps its project.
+  `batch_render` stops there and lists the values left. Layout exports cannot
+  be cancelled and are not covered.
+- A PNG over 1.5 MB gets a scaled preview (TASK-31): 1568 px on the long edge,
+  PNG or JPEG under 1.5 MB, with a note giving both pixel sizes. Without
+  Pillow (the `pptx` extra brings it) a note says why no image is attached.
+- `qgis_eval`'s description lists crash traps reproduced on QGIS 3.34
+  (TASK-32).
+- `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT`: at least this many seconds per
+  headless call; `0` or `off` for no deadline.
 
 ### Security
 
@@ -21,6 +44,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `=false` with no key in the file left eval on.
 
 ### Fixed
+
+- A headless call ignored its timeout and held the runner's lock, so one
+  render that never ended blocked every later call (TASK-33). The runner's
+  process tree is now stopped at the deadline, `HeadlessTimeoutError` says the
+  loaded project is gone, and the next call starts a fresh runner.
+- `qgis_eval` code calling `sys.exit()` or raising `KeyboardInterrupt` ended
+  the headless runner and its project. It now returns `executed: false`
+  (TASK-30).
+- `qgis_render_from_duckdb` passed no timeout and got 30 s; it gets 120 s like
+  the other renders.
 
 - A UTF-16 `config.toml` no longer raises out of the config readers; a UTF-8
   byte-order mark is accepted. A `transport`, `host`, or `port` of the wrong

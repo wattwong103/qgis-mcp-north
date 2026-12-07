@@ -348,6 +348,7 @@ class QgisMCPServer(QObject):
                 "get_qgis_info": self.get_qgis_info,
                 "load_project": self.load_project,
                 "get_project_info": self.get_project_info,
+                "project_snapshot": self.project_snapshot,
                 "execute_code": self.execute_code,
                 "add_vector_layer": self.add_vector_layer,
                 "add_raster_layer": self.add_raster_layer,
@@ -625,6 +626,97 @@ class QgisMCPServer(QObject):
             info["layers"].append(layer_info)
 
         return info
+
+    _SNAPSHOT_KINDS: ClassVar[dict] = {
+        "QgsVectorLayer": "vector",
+        "QgsRasterLayer": "raster",
+        "QgsMeshLayer": "mesh",
+        "QgsVectorTileLayer": "vector_tile",
+        "QgsPointCloudLayer": "point_cloud",
+        "QgsAnnotationLayer": "annotation",
+        "QgsGroupLayer": "group",
+        "QgsTiledSceneLayer": "tiled_scene",
+    }
+
+    def project_snapshot(self, max_layers=50, max_fields=30, **kwargs):
+        """The open project in one read (TASK-35). Changes nothing.
+
+        Layers come in Layers-panel order (groups flattened), then any layer in
+        the registry but not in the tree. Sources are ``publicSource()``; the
+        server redacts them again before they reach the model.
+        """
+        project = QgsProject.instance()
+        max_layers = max(0, int(max_layers))
+        max_fields = max(0, int(max_fields))
+
+        ordered = []
+        seen = set()
+        for node in project.layerTreeRoot().findLayers():
+            layer = node.layer()
+            if layer is not None and layer.id() not in seen:
+                seen.add(layer.id())
+                ordered.append((layer, node))
+        for layer in project.mapLayers().values():
+            if layer.id() not in seen:
+                seen.add(layer.id())
+                ordered.append((layer, None))
+
+        layers = []
+        for layer, node in ordered[:max_layers]:
+            entry = {
+                "layer_id": layer.id(),
+                "name": layer.name(),
+                "type": self._SNAPSHOT_KINDS.get(type(layer).__name__, type(layer).__name__),
+                "provider": layer.providerType() or "",
+                "source": layer.publicSource(),
+                "crs": self._crs_label(layer),
+                "valid": bool(layer.isValid()),
+                "visible": bool(node is not None and node.isVisible()),
+            }
+            if layer.type() == LAYER_VECTOR:
+                fields = layer.fields()
+                entry["geometry_type"] = self._geom_label(layer)
+                entry["n_features"] = int(layer.featureCount())
+                entry["n_selected"] = int(layer.selectedFeatureCount())
+                entry["n_fields"] = fields.count()
+                entry["fields"] = [
+                    {"name": fields.at(i).name(), "type": fields.at(i).typeName()}
+                    for i in range(min(fields.count(), max_fields))
+                ]
+            layers.append(entry)
+
+        layouts = []
+        for layout in project.layoutManager().printLayouts():
+            atlas = layout.atlas()
+            layouts.append({
+                "name": layout.name(),
+                "n_pages": int(layout.pageCollection().pageCount()),
+                "atlas_enabled": bool(atlas is not None and atlas.enabled()),
+            })
+
+        snapshot = {
+            "project_path": project.fileName() or "",
+            "title": project.title() or "",
+            "crs": project.crs().authid() or "",
+            "n_layers": len(ordered),
+            "layers": layers,
+            "layouts": layouts,
+            "map_themes": list(project.mapThemeCollection().mapThemes()),
+            "canvas": None,
+        }
+        # Plugin transport only: headless has no canvas, and its stub raises.
+        try:
+            canvas = self.iface.mapCanvas() if self.iface is not None else None
+            rect = canvas.extent() if canvas is not None else None
+            if rect is not None:
+                snapshot["canvas"] = {
+                    "extent": [rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum()],
+                    "scale": float(canvas.scale()),
+                    "crs": canvas.mapSettings().destinationCrs().authid() or "",
+                }
+        except Exception:
+            snapshot["canvas"] = None
+        return snapshot
 
     def _get_layer_type(self, layer):
         if layer.type() == LAYER_VECTOR:

@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **36 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **37 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -108,7 +108,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (36 workflow + 1 escape hatch)
+## 4. Tool surface (37 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -122,7 +122,7 @@ Liveness check against the active executor (plugin socket or headless subprocess
 
 Plugin-side health checks plus `enrich_diagnose` (server vs plugin version match) and a `config_file` check: `ok` with `{path, present}`, or `error` with `{path, error, hint, effect}` when `config.toml` exists but cannot be read or parsed (§2), which also turns `healthy` into `degraded`. Always registered. Call this after an update, when a tool looks missing, or when `qgis_eval` is refused unexpectedly.
 
-### Inspection & Loading (3)
+### Inspection & Loading (4)
 
 #### `qgis_layer_inspect(path: str) → LayerInfo`
 
@@ -169,6 +169,38 @@ ProjectInfo = {
 ```
 
 Chains into: `qgis_export_layout`, `qgis_render_map`, `qgis_batch_render`.
+
+#### `qgis_project_inspect(max_layers: int = 50, max_fields: int = 30) → ProjectSnapshot`
+
+The project already open, in one read-only call (v1.28, TASK-35). Loads nothing and changes nothing. Before it, the `qgis://project` resource gave at most 10 layers with no fields, sources or layouts, `qgis_project_load` had to load a file first, and `qgis_layer_inspect` takes one file at a time. Most useful in plugin transport before `qgis_batch_render`, `qgis_export_layout` or `qgis_export_atlas`. A new tool rather than a wider `qgis_project_load`, because loading and describing differ in what they change; compound mode reaches it as `qgis_inspect(kind="open_project")`.
+
+```python
+ProjectSnapshot = {
+    "project_path": str,           # "" for a project never saved
+    "title": str,
+    "crs": str,
+    "n_layers": int,               # all of them, also past max_layers
+    "layers": [{                   # Layers-panel order, groups flattened; then layers not in the panel
+        "layer_id": str, "name": str,
+        "type": str,               # vector, raster, mesh, vector_tile, point_cloud, annotation, group, tiled_scene
+        "provider": str,
+        "source": str,             # publicSource(), then redacted again server-side (datasources.redact)
+        "crs": str, "valid": bool,
+        "visible": bool,           # checked, with every parent group checked
+        # vector only:
+        "geometry_type": str, "n_features": int, "n_selected": int,
+        "n_fields": int,           # all of them
+        "fields": [{"name": str, "type": str}],   # the first max_fields
+    }],
+    "layers_truncated": bool,
+    "layouts": [{"name": str, "n_pages": int, "atlas_enabled": bool}],
+    "map_themes": [str],
+    "canvas": {"extent": [xmin, ymin, xmax, ymax], "scale": float, "crs": str} | None,  # plugin transport only
+    "transport": str,
+}
+```
+
+`max_layers` is 1 to 500 and `max_fields` 0 to 500; other values raise `InvalidArgumentError`. A source keeps no password, user, key, token or query string and is cut at 200 characters. An older plugin without `project_snapshot` gets an error that names the restart.
 
 ### Analysis (8)
 
