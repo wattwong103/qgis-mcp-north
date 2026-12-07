@@ -58,6 +58,8 @@ Out of scope: replacing upstream as a general-purpose QGIS MCP. We intentionally
 
 **Headless runtime.** Standalone PyQGIS via `qgis_process` (CLI) for simple ops, with a long-lived Python subprocess holding `QgsApplication` for complex ops. Headless mode forces `QT_QPA_PLATFORM=offscreen` and disables any GUI calls. Render only — no project save, no plugin install, no UI mutation.
 
+**Headless deadline (TASK-33).** Each headless call waits at most its tool's `timeout`, the same number the plugin transport's socket uses (30 s when a tool passes none; renders 60 to 180 s; long jobs and `qgis_eval` 300 s). Past it, a watchdog thread kills the runner and everything in its process tree (`taskkill /T` on Windows, where the launcher is a `.bat`; the runner's own process group elsewhere), so the blocked pipe read sees end of file. The read stays a plain blocking read: `select` does not work on pipes on Windows. The call raises `HeadlessTimeoutError`, which names the command and says the loaded project and layers are gone, and the next call spawns a fresh runner. A call waiting on the lock is held up only until then. The request write is inside the deadline too, so a runner that stops reading cannot block it. Spawning has its own deadline of 120 s for the runner's `ready`, outside the call's. `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT` raises every deadline, the spawn's included, to at least that many seconds; `0` or `off` turns them off; any other value is refused with `InvalidArgumentError`. The plugin transport is unchanged: its socket gives up on the client side and QGIS Desktop carries on (TASK-34 covers the render itself).
+
 **Launcher resolution (headless).** `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER` always wins. Otherwise, by platform:
 
 | Platform | Probed, in order |
@@ -951,6 +953,7 @@ sim-vs-GPS 500 m figure. The cells come from `qgis_mesh_cells`.
 - `FieldNotFoundError(field, available_fields)` → list available fields in the message
 - `CrsMismatchError(layer_crs, project_crs)` → suggest passing `crs=...`
 - `HeadlessUnavailableError` → suggest installing PyQGIS or switching transport
+- `HeadlessTimeoutError(command, seconds)` → the headless runner was stopped at the call's deadline and its loaded project is gone; suggest drawing less, reloading the project, or raising `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT`
 
 The mcp-builder skill emphasizes "actionable error messages." Every error message ends with one suggested next tool call.
 
@@ -1088,7 +1091,7 @@ Resolved during v0.4 (2026-05-01):
 
 15. ~~**Headless launcher discovery**~~ → On Windows, auto-detect `python-qgis-ltr.bat` / `python-qgis.bat` from `M:\QGIS LTR\bin\`, common OSGeo4W roots, and `C:\Program Files\QGIS *\bin\`. Override via `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER`. On Linux/macOS we currently fall back to `sys.executable` and assume PyQGIS is on the active Python's path — needs revisiting if a Linux user reports it.
 
-16. ~~**Subprocess lifecycle**~~ → Lazy-spawn on first dispatch, hold open across the MCP server's lifetime, drain via a `{"type": "shutdown"}` message in `__del__`. `initQgis` costs ~1-2s per spawn, so keeping the process alive is essential. A single `threading.Lock` serializes dispatches — fine for MCP's per-tool-call model.
+16. ~~**Subprocess lifecycle**~~ → Lazy-spawn on first dispatch, hold open across the MCP server's lifetime, drain via a `{"type": "shutdown"}` message in `__del__`. `initQgis` costs ~1-2s per spawn, so keeping the process alive is essential. A single `threading.Lock` serializes dispatches — fine for MCP's per-tool-call model. A call past its deadline stops the runner and the next call spawns a new one (TASK-33, §2 Headless deadline).
 
 Still open after v0.4:
 

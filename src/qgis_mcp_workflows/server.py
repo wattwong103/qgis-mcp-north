@@ -2486,7 +2486,7 @@ def qgis_render_from_duckdb(
         "dpi": dpi,
     }
     wkt_params.update(sent)
-    result = get_executor().dispatch("render_wkt_features", wkt_params)
+    result = get_executor().dispatch("render_wkt_features", wkt_params, timeout=120)
     style_applied, fonts_missing = echoed_style(result, sent, _executor_transport_name())
 
     return DuckDbRenderResult(

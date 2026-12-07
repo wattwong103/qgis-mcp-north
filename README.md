@@ -163,6 +163,7 @@ GUFM recipes: [`docs/gufm-usage.md`](docs/gufm-usage.md). PFLOW (historical): [`
 | `QGIS_MCP_WORKFLOWS_HOST` | `localhost` | Plugin socket host |
 | `QGIS_MCP_WORKFLOWS_PORT` | `9877` | Plugin socket port (upstream uses 9876) |
 | `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER` | (auto-detected) | Headless: Windows `python-qgis(-ltr).bat`, or macOS `<QGIS.app>/Contents/MacOS/bin/python3` (QGIS 3) / `<QGIS.app>/Contents/MacOS/python` (QGIS 4) |
+| `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT` | (per tool) | Headless: at least this many seconds per call; `0` or `off` for no deadline |
 | `QGIS_MCP_WORKFLOWS_LOG_FILE` | `~/.local/share/qgis-mcp-workflows/server.log` | Rotating log (5MB × 3); empty disables |
 | `QGIS_MCP_WORKFLOWS_LOG_LEVEL` | `INFO` | File log level (console always WARNING+) |
 
@@ -190,6 +191,11 @@ QGIS_MCP_WORKFLOWS_TRANSPORT=headless uv run --no-sync qgis-mcp-workflows-server
 `HeadlessExecutor` lazy-spawns a PyQGIS subprocess on first dispatch and keeps it
 open for the MCP session lifetime. `initQgis` costs ~1-2s per cold start; never
 restart per call.
+
+A headless call that outlives its tool's timeout (30 s to 300 s, the same as the
+plugin socket's) stops the subprocess, and the error says the loaded project is
+gone; the next call starts a fresh one. Set `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT`
+to give every call at least that many seconds, or `0` to wait for ever.
 
 With no plugin listening and no headless launcher found, `--transport=auto` (the
 default) still starts: tools return a "No QGIS backend" error until QGIS is

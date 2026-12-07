@@ -33,6 +33,15 @@ both paths from the launcher and injects them.
 
 Raises ``HeadlessUnavailableError`` when no launcher is reachable; the user
 should either install OSGeo4W, set the env var, or use ``--transport=plugin``.
+
+Deadline (TASK-33): every ``dispatch`` waits at most its ``timeout`` (the
+per-tool value, ``TIMEOUT_DEFAULT`` when none). Past it a watchdog thread
+stops the runner and its process tree, the blocked pipe read sees EOF, and
+``HeadlessTimeoutError`` says the loaded project is gone. The next call starts
+a fresh runner. The read stays a plain blocking read in this thread, so it
+works on Windows, where ``select`` does not work on pipes.
+``QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT`` raises every deadline to at least that
+many seconds; ``0`` turns the deadline off.
 """
 
 from __future__ import annotations
@@ -42,6 +51,7 @@ import glob
 import json
 import os
 import platform
+import signal
 import subprocess
 import sys
 import threading
@@ -49,10 +59,17 @@ from typing import ClassVar
 
 from qgis_mcp_workflows.errors import (
     ExecutorError,
+    HeadlessTimeoutError,
     HeadlessUnavailableError,
+    InvalidArgumentError,
     LayerNotFoundError,
 )
 from qgis_mcp_workflows.helpers import HEADER_STRUCT, TIMEOUT_DEFAULT
+
+TIMEOUT_ENV_VAR = "QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT"
+# initQgis plus the plugin import. A cold first start on Windows can take tens of
+# seconds; a runner that has not said "ready" by then is not going to.
+SPAWN_TIMEOUT = 120
 
 
 class HeadlessExecutor:
@@ -83,8 +100,17 @@ class HeadlessExecutor:
         "/Applications/QGIS*.app/Contents/MacOS/python",
     )
 
-    def __init__(self, launcher: str | None = None) -> None:
+    def __init__(self, launcher: str | None = None, runner_path: str | None = None) -> None:
         self._launcher = launcher or self._resolve_launcher()
+        # Run the script by absolute path rather than via ``-m``: the QGIS
+        # Python doesn't have ``qgis_mcp_workflows`` installed in its site-packages,
+        # so the import-system resolution would fail before the runner could
+        # bootstrap sys.path. Direct script invocation sidesteps that — the
+        # runner then adds the repo root to sys.path so it can import
+        # ``qgis_mcp_workflows_plugin``. Tests pass a fake runner here.
+        self._runner_path = runner_path or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "headless_runner.py"
+        )
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()  # serialize dispatch — one outstanding command at a time
 
@@ -141,16 +167,7 @@ class HeadlessExecutor:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
 
-        # Run the script by absolute path rather than via ``-m``: the QGIS
-        # Python doesn't have ``qgis_mcp_workflows`` installed in its site-packages,
-        # so the import-system resolution would fail before the runner could
-        # bootstrap sys.path. Direct script invocation sidesteps that — the
-        # runner then adds the repo root to sys.path so it can import
-        # ``qgis_mcp_workflows_plugin``.
-        runner_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "headless_runner.py"
-        )
-        cmd = [self._launcher, runner_path]
+        cmd = [self._launcher, self._runner_path]
 
         # Pass the repo root explicitly so the runner can put it on sys.path.
         env = os.environ.copy()
@@ -167,16 +184,25 @@ class HeadlessExecutor:
                 env=env,
                 # On Windows, .bat files require shell=False with the launcher
                 # as argv[0]; subprocess handles that correctly.
+                # POSIX: its own process group, so a deadline kill reaches
+                # anything the runner started that still holds the pipes.
+                start_new_session=os.name != "nt",
             )
         except (FileNotFoundError, OSError) as exc:
             raise HeadlessUnavailableError(f"failed to spawn {self._launcher!r}: {exc}") from exc
 
         # Wait for the runner's "ready" signal.
-        ready = self._read_message(proc)
+        spawn_deadline = deadline_from_env(SPAWN_TIMEOUT)
+        ready, expired = self._read_within(proc, spawn_deadline)
+        if expired:
+            self._reap(proc)
+            raise HeadlessUnavailableError(
+                f"runner did not signal ready within {spawn_deadline:g} s, so it was stopped"
+            )
         if ready is None or ready.get("status") != "ready":
             stderr_tail = self._drain_stderr(proc)
-            with contextlib.suppress(Exception):
-                proc.kill()
+            self._kill_tree(proc)
+            self._reap(proc)
             raise HeadlessUnavailableError(
                 f"runner did not signal ready; stderr tail: {stderr_tail[-1000:]!r}"
             )
@@ -248,6 +274,89 @@ class HeadlessExecutor:
         return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
 
     @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        """Stop the runner and whatever it started that still holds its pipes.
+
+        Windows: the launcher is a ``.bat``, so ``proc`` is cmd.exe and the
+        Python that holds stdout is its child. Killing cmd.exe alone would leave
+        that Python running and the pipe open. POSIX: the runner leads its own
+        process group (``start_new_session``).
+        """
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,  # never the MCP stdio pipe (test_subprocess_stdin)
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+        else:
+            with contextlib.suppress(Exception):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.kill()
+
+    @staticmethod
+    def _reap(proc: subprocess.Popen) -> None:
+        """Wait for a stopped runner and close its pipes. Never raises."""
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+
+    @classmethod
+    def _read_within(
+        cls, proc: subprocess.Popen, seconds: float | None, request: dict | None = None
+    ) -> tuple[dict | None, bool]:
+        """Send ``request`` (if any) and read one message, within ``seconds``.
+
+        Returns ``(message, expired)``. ``expired`` is True when the watchdog
+        fired; the runner is then stopped (or being stopped) and must not be
+        reused, even if a message slipped through just before the kill. The
+        write is inside the deadline too: a runner that stops reading blocks it
+        once the pipe buffer is full.
+        """
+
+        def _exchange() -> dict | None:
+            if request is not None:
+                cls._write_message(proc, request)
+            return cls._read_message(proc)
+
+        if seconds is None:
+            return _exchange(), False
+        state = threading.Lock()
+        flags = {"done": False, "fired": False}
+
+        def _expire() -> None:
+            with state:
+                if flags["done"]:
+                    return
+                flags["fired"] = True
+            cls._kill_tree(proc)
+
+        timer = threading.Timer(seconds, _expire)
+        timer.daemon = True
+        timer.start()
+        error: Exception | None = None
+        message: dict | None = None
+        try:
+            message = _exchange()
+        except (OSError, ValueError) as exc:
+            error = exc  # a kill can close the pipe under the write or the read
+        finally:
+            with state:
+                flags["done"] = True
+            timer.cancel()
+        if error is not None and not flags["fired"]:
+            raise error
+        return message, flags["fired"]
+
+    @staticmethod
     def _drain_stderr(proc: subprocess.Popen, max_bytes: int = 4000) -> str:
         try:
             data = proc.stderr.read(max_bytes) if proc.stderr else b""
@@ -290,11 +399,21 @@ class HeadlessExecutor:
         self, command: str, params: dict | None = None, timeout: int | None = None
     ) -> dict:
         with self._lock:
-            proc = self._ensure_proc()
-            self._write_message(proc, {"type": command, "params": params or {}})
-            response = self._read_message(proc)
+            seconds = deadline_from_env(timeout or TIMEOUT_DEFAULT)
+            proc = self._ensure_proc()  # a spawn has its own deadline, outside this one
+            response, expired = self._read_within(
+                proc, seconds, {"type": command, "params": params or {}}
+            )
+            if expired:
+                self._reap(proc)
+                self._proc = None
+                raise HeadlessTimeoutError(command, seconds)
             if response is None:
+                # Stop whatever still holds stderr before reading it to EOF.
+                self._kill_tree(proc)
                 stderr_tail = self._drain_stderr(proc)
+                self._reap(proc)
+                self._proc = None
                 raise HeadlessUnavailableError(
                     f"runner closed stdout while handling {command!r}; "
                     f"stderr tail: {stderr_tail[-1000:]!r}"
@@ -322,7 +441,8 @@ class HeadlessExecutor:
                     try:
                         self._proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        self._proc.kill()
+                        self._kill_tree(self._proc)
+                        self._reap(self._proc)
         finally:
             self._proc = None
 
@@ -356,6 +476,28 @@ def _map_error(command: str, message: str) -> Exception:
     return ExecutorError(command, message)
 
 
-# Use TIMEOUT_DEFAULT to avoid an unused-import warning while keeping the
-# constant available for future per-command timeout enforcement.
-_ = TIMEOUT_DEFAULT
+def deadline_from_env(call_seconds: float | None) -> float | None:
+    """The deadline one headless call gets, after ``QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT``.
+
+    Unset or blank: the call's own value. ``0`` or ``off``: no deadline (None).
+    A positive number N: at least N seconds, so the variable can only give a call
+    more time. Anything else is refused rather than read as "no deadline".
+    Read per call, like ``QGIS_MCP_WORKFLOWS_PROVENANCE``.
+    """
+    raw = os.environ.get(TIMEOUT_ENV_VAR, "").strip()
+    if not raw:
+        return call_seconds
+    if raw.lower() in ("0", "off"):
+        return None
+    try:
+        floor = float(raw)
+    except ValueError:
+        floor = -1.0
+    if not 0 < floor < float("inf"):  # also refuses nan
+        raise InvalidArgumentError(
+            f"{TIMEOUT_ENV_VAR}={raw!r} is not a number of seconds.",
+            "set it to a positive number of seconds, or 0 for no deadline, and restart the server",
+        )
+    if call_seconds is None:
+        return floor
+    return max(call_seconds, floor)
