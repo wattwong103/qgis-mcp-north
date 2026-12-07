@@ -660,6 +660,13 @@ Chains into: `qgis_make_grid` (pass `extent`), `qgis_spatial_join`, `qgis_aggreg
 
 Execute arbitrary PyQGIS. Try `qgis_expression` first for a calculated column or a filter, and `qgis_recipe` for a reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon. Available in plugin transport (executes in QGIS); in headless transport, runs in the standalone PyQGIS subprocess. `return_vars` lists local variables to capture and return JSON-serialized. Stays available while `allow_python_eval` is true (the default; see §2). When that flag is false, is not a TOML boolean, or `config.toml` cannot be read or parsed, the call raises `PythonEvalDisabledError` and does not run the code. Turning the flag off does not disable `qgis_recipe`.
 
+Crash traps, in the description (TASK-32), each reproduced on QGIS 3.34 in a throwaway subprocess:
+- Keep the object that owns a returned part in a variable. `layer.renderer().ranges()[0].symbol().clone()` segfaulted 3 runs of 3, because the range is freed before `clone()`; `ranges = layer.renderer().ranges()` then `ranges[0].symbol().clone()` survived 3 of 3. `QgsPalLayerSettings().format().buffer()` used after the line crashed, raised, or corrupted the heap.
+- After `setRenderer`, the old renderer and its symbols are freed: using one read freed memory without an error once and raised `RuntimeError` twice. A layer removed from the project raises `RuntimeError` cleanly, so it is not listed.
+- Plugin transport runs eval on QGIS Desktop's GUI thread (the plugin's 25 ms `QTimer`), so a dialog, an event loop or a long loop freezes Desktop. In headless, `QEventLoop().exec_()` ran until the call's deadline stopped the runner (TASK-33). A widget alone did not crash the offscreen runner, so that is not listed.
+
+Mapsuke's other notes (a `qgis._3d` import before 3D APIs, labels on very large polygons hanging a layout export, a pandas datetime case) were not reproduced here and are left out.
+
 ```python
 EvalResult = {
     "stdout": str,

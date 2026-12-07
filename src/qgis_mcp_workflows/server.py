@@ -4998,6 +4998,18 @@ def qgis_eval(
     headless transport, executes in the standalone PyQGIS subprocess.
     Either way, this can mutate state — annotated as destructive.
 
+    Crash traps (checked on QGIS 3.34; in plugin transport a crash closes
+    QGIS Desktop):
+    - Keep the object that owns a returned part in a variable:
+      ``ranges = layer.renderer().ranges()``, then
+      ``ranges[0].symbol().clone()``. The one-line chain frees the range
+      first and crashes; so does ``QgsPalLayerSettings().format().buffer()``.
+    - After ``setRenderer``, the old renderer and its symbols are freed;
+      do not touch them.
+    - Plugin transport runs this code on Desktop's GUI thread: no dialogs,
+      event loops or long loops, which freeze it. Headless stops a call at
+      its timeout (300 s) and loses the loaded project.
+
     Returns: ``EvalResult`` with stdout, stderr, captured ``return_values``
     (if ``return_vars`` was given), and exception traceback (if any).
     """
