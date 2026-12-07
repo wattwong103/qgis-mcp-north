@@ -76,3 +76,33 @@ def test_unset_var_omitted_from_return_values(fake_executor):
     result = qgis_eval(code="defined = 1", return_vars=["defined", "undefined"])
     assert "undefined" not in result.return_values
     assert result.return_values["defined"] == 1
+
+
+def _execute_code_handler_types() -> list[str]:
+    """Exception names the plugin's ``execute_code`` catches, read from its source."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / "qgis_mcp_workflows_plugin" / "plugin.py").read_text(
+        encoding="utf-8"
+    )
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.FunctionDef) and node.name == "execute_code":
+            return [
+                handler.type.id
+                for stmt in ast.walk(node)
+                if isinstance(stmt, ast.Try)
+                for handler in stmt.handlers
+                if isinstance(handler.type, ast.Name)
+            ]
+    raise AssertionError("execute_code not found in plugin.py")
+
+
+def test_execute_code_catches_base_exception():
+    """TASK-30: sys.exit() or KeyboardInterrupt in eval code must not end the runner.
+
+    Every handler above execute_code catches Exception only, so a SystemExit that
+    execute_code lets through ends the headless runner (and its loaded project).
+    The live check is tests/test_headless_executor.py::test_eval_sys_exit_keeps_the_runner.
+    """
+    assert "BaseException" in _execute_code_handler_types()

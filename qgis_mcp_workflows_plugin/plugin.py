@@ -620,11 +620,14 @@ class QgisMCPServer(QObject):
             if return_vars:
                 response["return_values"] = captured
             return response
-        except Exception as e:
+        # BaseException, not Exception (TASK-30): sys.exit() or KeyboardInterrupt in
+        # eval code would otherwise pass every handler above this one, end the
+        # headless runner with its loaded project, or leave QGIS Desktop's timer slot.
+        except BaseException as e:
             error_traceback = traceback.format_exc()
             return {
                 "executed": False,
-                "error": str(e),
+                "error": str(e) if isinstance(e, Exception) else f"{type(e).__name__}: {e}",
                 "traceback": error_traceback,
                 "stdout": stdout_capture.getvalue(),
                 "stderr": stderr_capture.getvalue(),

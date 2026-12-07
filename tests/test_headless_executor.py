@@ -72,3 +72,21 @@ def test_add_vector_layer_returns_layer_id(headless_executor):
         assert info["crs"] == "EPSG:4326"
         # cleanup so a subsequent test doesn't see this layer
         headless_executor.dispatch("remove_layer", {"layer_id": layer_id})
+
+
+@requires_qgis_python
+@pytest.mark.parametrize("statement", ["import sys; sys.exit(3)", "raise KeyboardInterrupt"])
+def test_eval_sys_exit_keeps_the_runner(headless_executor, statement):
+    """TASK-30: eval code that exits returns executed=False; the runner and its state survive."""
+    headless_executor.dispatch("execute_code", {"code": "QgsProject.instance().setTitle('kept')"})
+    pid_before = headless_executor._proc.pid
+
+    result = headless_executor.dispatch("execute_code", {"code": statement})
+
+    assert result["executed"] is False
+    assert result["error"].split(":")[0] in ("SystemExit", "KeyboardInterrupt")
+    after = headless_executor.dispatch(
+        "execute_code", {"code": "title = QgsProject.instance().title()", "return_vars": ["title"]}
+    )
+    assert after["return_values"] == {"title": "kept"}
+    assert headless_executor._proc.pid == pid_before
