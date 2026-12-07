@@ -93,7 +93,7 @@ def test_dropped_plugin_connection_is_a_tool_error(monkeypatch):
         def connect(self):
             return True
 
-        def send_command(self, command, params, timeout=None):
+        def send_command(self, command, params, timeout=None, deadline_s=None):
             raise ConnectionResetError("QGIS closed the socket")
 
         def disconnect(self):

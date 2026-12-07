@@ -444,6 +444,56 @@ class ProjectInfo(BaseModel):
     unavailable_layers: Annotated[list[str], Field(description="Layers in the project whose data source is missing (kept as unavailable, not drawn).")] = []
 
 
+class SnapshotField(BaseModel):
+    name: str
+    type: str
+
+
+class SnapshotLayer(BaseModel):
+    """One layer of the open project, as ``qgis_project_inspect`` reports it."""
+
+    layer_id: str
+    name: str
+    type: Annotated[str, Field(description="vector, raster, mesh, vector_tile, point_cloud, annotation, group, tiled_scene, or the QGIS class name.")]
+    provider: str
+    source: Annotated[str, Field(description="Data source with passwords, users, keys, tokens and query strings redacted; at most 200 characters.")]
+    crs: str
+    valid: bool
+    visible: Annotated[bool, Field(description="Checked in the Layers panel, with every parent group checked.")]
+    geometry_type: Annotated[str | None, Field(description="Vector only: point, line, polygon or no_geom.")] = None
+    n_features: Annotated[int | None, Field(description="Vector only. -1 when the provider cannot count cheaply.")] = None
+    n_selected: Annotated[int | None, Field(description="Vector only: selected features.")] = None
+    n_fields: Annotated[int | None, Field(description="Vector only: all fields, also those past max_fields.")] = None
+    fields: Annotated[list[SnapshotField] | None, Field(description="Vector only: the first max_fields fields.")] = None
+
+
+class SnapshotLayout(BaseModel):
+    name: str
+    n_pages: int
+    atlas_enabled: bool
+
+
+class CanvasView(BaseModel):
+    extent: list[float] = Field(..., description="[xmin, ymin, xmax, ymax] in the canvas CRS")
+    scale: float
+    crs: str
+
+
+class ProjectSnapshot(BaseModel):
+    """The project already open in QGIS, in one read (TASK-35)."""
+
+    project_path: Annotated[str, Field(description="Empty for a project never saved.")]
+    title: str
+    crs: str
+    n_layers: Annotated[int, Field(description="Every layer in the project, also those past max_layers.")]
+    layers: Annotated[list[SnapshotLayer], Field(description="Layers-panel order, groups flattened; then layers not in the panel. At most max_layers.")]
+    layers_truncated: bool
+    layouts: list[SnapshotLayout]
+    map_themes: list[str]
+    canvas: Annotated[CanvasView | None, Field(description="Plugin transport only: the map canvas view. None in headless.")] = None
+    transport: str
+
+
 class ClassEntry(BaseModel):
     value: str
     color: str
@@ -1951,6 +2001,86 @@ def qgis_project_load(
     )
 
 
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, idempotentHint=True, destructiveHint=False, openWorldHint=False
+    )
+)
+def qgis_project_inspect(
+    max_layers: Annotated[int, Field(description="Most layers to describe, 1 to 500. n_layers always counts them all.")] = 50,
+    max_fields: Annotated[int, Field(description="Most fields to list per vector layer, 0 to 500. n_fields always counts them all.")] = 30,
+) -> ProjectSnapshot:
+    """Describe the project already open in QGIS, in one read-only call.
+
+    When to use: before ``qgis_batch_render``, ``qgis_export_layout`` or
+    ``qgis_export_atlas`` in plugin transport, to see what North has open:
+    layers in Layers-panel order with id, type, provider, redacted source,
+    CRS, validity and visibility; for vector layers the geometry type,
+    feature and selection counts and fields; print layouts with page counts
+    and atlas state; map themes; and, in plugin transport, the canvas extent
+    and scale. Loads nothing and changes nothing. To open a file use
+    ``qgis_project_load``; for a file on disk, ``qgis_layer_inspect``.
+
+    Returns: ``ProjectSnapshot``. ``layers_truncated`` and each layer's
+    ``n_fields`` say when a cap cut the list.
+    """
+    from qgis_mcp_workflows.datasources import redact
+    from qgis_mcp_workflows.errors import ExecutorError
+    from qgis_mcp_workflows.executors import get_executor
+
+    if isinstance(max_layers, bool) or not isinstance(max_layers, int) or not 1 <= max_layers <= 500:
+        raise InvalidArgumentError(f"max_layers must be a whole number from 1 to 500, got {max_layers!r}.")
+    if isinstance(max_fields, bool) or not isinstance(max_fields, int) or not 0 <= max_fields <= 500:
+        raise InvalidArgumentError(f"max_fields must be a whole number from 0 to 500, got {max_fields!r}.")
+
+    try:
+        result = get_executor().dispatch(
+            "project_snapshot", {"max_layers": max_layers, "max_fields": max_fields}, timeout=30
+        )
+    except ExecutorError as err:
+        if "Unknown command type" not in err.message:
+            raise
+        raise ExecutorError(
+            "project_snapshot",
+            "the QGIS plugin is older than this server (project_snapshot arrived in 1.28.0). "
+            "Next: restart QGIS (plugin transport) or the MCP server (headless) so it loads the "
+            "plugin from this checkout, then retry",
+        ) from err
+
+    layers = []
+    for la in result.get("layers", [])[:max_layers]:
+        fields = la.get("fields")
+        layers.append(SnapshotLayer(
+            layer_id=la["layer_id"],
+            name=la["name"],
+            type=la["type"],
+            provider=la.get("provider", ""),
+            source=redact(la.get("source", "")),
+            crs=la.get("crs", ""),
+            valid=bool(la.get("valid")),
+            visible=bool(la.get("visible")),
+            geometry_type=la.get("geometry_type"),
+            n_features=la.get("n_features"),
+            n_selected=la.get("n_selected"),
+            n_fields=la.get("n_fields"),
+            fields=None if fields is None else [SnapshotField(**f) for f in fields[:max_fields]],
+        ))
+    n_layers = int(result.get("n_layers", len(layers)))
+    canvas = result.get("canvas")
+    return ProjectSnapshot(
+        project_path=result.get("project_path", ""),
+        title=result.get("title", ""),
+        crs=result.get("crs", ""),
+        n_layers=n_layers,
+        layers=layers,
+        layers_truncated=n_layers > len(layers),
+        layouts=[SnapshotLayout(**lo) for lo in result.get("layouts", [])],
+        map_themes=list(result.get("map_themes", [])),
+        canvas=CanvasView(**canvas) if canvas else None,
+        transport=_executor_transport_name(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tools — Styling (2)
 # ---------------------------------------------------------------------------
@@ -2486,7 +2616,7 @@ def qgis_render_from_duckdb(
         "dpi": dpi,
     }
     wkt_params.update(sent)
-    result = get_executor().dispatch("render_wkt_features", wkt_params)
+    result = get_executor().dispatch("render_wkt_features", wkt_params, timeout=120)
     style_applied, fonts_missing = echoed_style(result, sent, _executor_transport_name())
 
     return DuckDbRenderResult(
@@ -4997,6 +5127,18 @@ def qgis_eval(
     In plugin transport, executes inside the running QGIS process. In
     headless transport, executes in the standalone PyQGIS subprocess.
     Either way, this can mutate state — annotated as destructive.
+
+    Crash traps (checked on QGIS 3.34; in plugin transport a crash closes
+    QGIS Desktop):
+    - Keep the object that owns a returned part in a variable:
+      ``ranges = layer.renderer().ranges()``, then
+      ``ranges[0].symbol().clone()``. The one-line chain frees the range
+      first and crashes; so does ``QgsPalLayerSettings().format().buffer()``.
+    - After ``setRenderer``, the old renderer and its symbols are freed;
+      do not touch them.
+    - Plugin transport runs this code on Desktop's GUI thread: no dialogs,
+      event loops or long loops, which freeze it. Headless stops a call at
+      its timeout (300 s) and loses the loaded project.
 
     Returns: ``EvalResult`` with stdout, stderr, captured ``return_values``
     (if ``return_vars`` was given), and exception traceback (if any).

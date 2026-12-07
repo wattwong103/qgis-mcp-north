@@ -77,11 +77,15 @@ class QgisMCPClient:
             self.socket.settimeout(timeout)
             self._current_timeout = timeout
 
-    def send_command(self, command_type, params=None, timeout=TIMEOUT_DEFAULT):
+    def send_command(self, command_type, params=None, timeout=TIMEOUT_DEFAULT, deadline_s=None):
         if not self.socket:
             raise ConnectionError("Not connected to server")
 
         command = {"type": command_type, "params": params or {}}
+        if deadline_s is not None:
+            # TASK-34: a render still running then is cancelled by the plugin.
+            # Plugins before it ignore the key.
+            command["deadline_s"] = deadline_s
 
         try:
             data = json.dumps(command).encode("utf-8")

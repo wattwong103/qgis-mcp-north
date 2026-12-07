@@ -34,6 +34,7 @@ from qgis_mcp_workflows.server import (
     ODFlowResult,
     PptxResult,
     ProjectInfo,
+    ProjectSnapshot,
     RenderResult,
     StyleResult,
     TrajectoryResult,
@@ -46,6 +47,7 @@ from qgis_mcp_workflows.server import (
     qgis_layer_inspect,
     qgis_list_basemaps,
     qgis_load_layer,
+    qgis_project_inspect,
     qgis_project_load,
     qgis_render_catchment,
     qgis_render_choropleth,
@@ -64,7 +66,8 @@ from qgis_mcp_workflows.server import (
 _VALID_HINT = "use one of the values this tool's schema lists for that argument"
 
 # ---------------------------------------------------------------------------
-# qgis_inspect — replaces qgis_layer_inspect / qgis_load_layer / qgis_project_load
+# qgis_inspect — replaces qgis_layer_inspect / qgis_load_layer / qgis_project_load /
+# qgis_project_inspect
 # ---------------------------------------------------------------------------
 
 
@@ -74,18 +77,19 @@ _VALID_HINT = "use one of the values this tool's schema lists for that argument"
     )
 )
 def qgis_inspect(
-    kind: Annotated[Literal["layer", "project", "basemaps"], Field(description='"layer" for a vector/raster file, "project" for a .qgz/.qgs, "basemaps" lists tile sources.')],
-    path: Annotated[str, Field(description="Absolute path to the file. Unused when kind='basemaps'.")] = "",
+    kind: Annotated[Literal["layer", "project", "open_project", "basemaps"], Field(description='"layer" for a vector/raster file, "project" loads a .qgz/.qgs, "open_project" describes the project already open without loading anything, "basemaps" lists tile sources.')],
+    path: Annotated[str, Field(description="Absolute path to the file. Unused when kind='open_project' or 'basemaps'.")] = "",
     register: Annotated[bool, Field(description="kind='layer' only: True keeps the layer loaded (mutates project) and returns layer_id; False loads transiently for metadata only.")] = False,
     name: Annotated[str | None, Field(description="kind='layer' + register=True only: optional display name.")] = None,
     crs: Annotated[str | None, Field(description='kind=\'layer\' + register=True only: override CRS, e.g. "EPSG:4326".')] = None,
-) -> LayerInfo | LoadedLayer | ProjectInfo | BasemapCatalogResult:
-    """Inspect or load a layer/project — compound replacement for the 3 inspection tools.
+) -> LayerInfo | LoadedLayer | ProjectInfo | ProjectSnapshot | BasemapCatalogResult:
+    """Inspect or load a layer/project — compound replacement for the 4 inspection tools.
 
     Dispatch:
     - kind="layer" + register=False → metadata-only inspect (no project mutation)
     - kind="layer" + register=True  → register layer + return layer_id
     - kind="project"                → load .qgz/.qgs + return layers + layouts
+    - kind="open_project"           → describe the open project, read-only (qgis_project_inspect)
 
     When to use: every read-only or layer/project-loading step in a pipeline.
     """
@@ -99,6 +103,8 @@ def qgis_inspect(
         if not path:
             raise InvalidArgumentError('qgis_inspect(kind="project") requires path.')
         return qgis_project_load(qgz_path=path)
+    if kind == "open_project":
+        return qgis_project_inspect()
     if kind == "basemaps":
         return qgis_list_basemaps()
     raise InvalidArgumentError(f"Unknown kind: {kind!r}.", _VALID_HINT)

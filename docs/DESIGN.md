@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **36 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **37 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -58,6 +58,12 @@ Out of scope: replacing upstream as a general-purpose QGIS MCP. We intentionally
 
 **Headless runtime.** Standalone PyQGIS via `qgis_process` (CLI) for simple ops, with a long-lived Python subprocess holding `QgsApplication` for complex ops. Headless mode forces `QT_QPA_PLATFORM=offscreen` and disables any GUI calls. Render only — no project save, no plugin install, no UI mutation.
 
+**Headless deadline (TASK-33).** Each headless call waits at most its tool's `timeout`, the same number the plugin transport's socket uses (30 s when a tool passes none; renders 60 to 180 s; long jobs and `qgis_eval` 300 s). Past it, a watchdog thread kills the runner and everything in its process tree (`taskkill /T` on Windows, where the launcher is a `.bat`; the runner's own process group elsewhere), so the blocked pipe read sees end of file. The read stays a plain blocking read: `select` does not work on pipes on Windows. The call raises `HeadlessTimeoutError`, which names the command and says the loaded project and layers are gone, and the next call spawns a fresh runner. A call waiting on the lock is held up only until then. The request write is inside the deadline too, so a runner that stops reading cannot block it. Spawning has its own deadline of 120 s for the runner's `ready`, outside the call's. `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT` raises every deadline, the spawn's included, to at least that many seconds; `0` or `off` turns them off; any other value is refused with `InvalidArgumentError`. The plugin transport has no watchdog: its socket gives up on the client side and QGIS Desktop carries on; the render deadline below ends the render itself.
+
+**Render deadline (TASK-34).** Both executors send `deadline_s` in the request envelope, beside `type` and `params`: the call's seconds less a margin of 15 %, at least 2 s and at most 10 s (`helpers.render_deadline`; 60 s gives 51 s). The plugin turns it into a `time.monotonic()` deadline for that command. All ten map renders (`render_map_base64`, `render_layers_to_path`, `render_wkt_features`, `render_choropleth`, `render_trajectory`, `render_od_flows`, `render_catchment`, `render_diagram_map`, `render_link_density`, `batch_render`) wait through `_wait_for_render`: a local `QEventLoop` that the job's `finished` or a single-shot `QTimer` ends. At the deadline the job is cancelled (`job.cancel()`, which returns once the workers see the flag) and the plugin raises an error starting `Render cancelled at its deadline`. The partial image is never saved. The server maps that text to `RenderTimeoutError`: QGIS, its project and its layers stay; in headless the render ends before the watchdog, so the runner survives. `batch_render` stops at the deadline and returns what it drew, with each value left listed in `errors`. A plugin older than this ignores `deadline_s`, and a server older than this sends none; either way renders wait as before. A command never starts inside another: Qt does not deliver the socket timer's event again while `process_server` runs (checked live on Qt 5), `process_server` also returns while a command runs, and `execute_command` refuses a nested command as Busy. `tests/test_render_deadline_live.py` runs the real socket server in a QGIS Python with an event loop.
+
+Layout exports (`QgsLayoutExporter` in `export_layout`, `compose_layout`, `compose_panels`, `export_atlas` and `batch_render` with a layout) have no cancel in QGIS, so they get no render deadline. In plugin transport a slow export still holds QGIS Desktop until it ends, and the socket gives up first. In headless the watchdog above stops the runner. Mapsuke's note that labels on very large polygons can hang an export was not reproduced, so no warning is given.
+
 **Launcher resolution (headless).** `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER` always wins. Otherwise, by platform:
 
 | Platform | Probed, in order |
@@ -102,7 +108,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (36 workflow + 1 escape hatch)
+## 4. Tool surface (37 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -116,7 +122,7 @@ Liveness check against the active executor (plugin socket or headless subprocess
 
 Plugin-side health checks plus `enrich_diagnose` (server vs plugin version match) and a `config_file` check: `ok` with `{path, present}`, or `error` with `{path, error, hint, effect}` when `config.toml` exists but cannot be read or parsed (§2), which also turns `healthy` into `degraded`. Always registered. Call this after an update, when a tool looks missing, or when `qgis_eval` is refused unexpectedly.
 
-### Inspection & Loading (3)
+### Inspection & Loading (4)
 
 #### `qgis_layer_inspect(path: str) → LayerInfo`
 
@@ -163,6 +169,38 @@ ProjectInfo = {
 ```
 
 Chains into: `qgis_export_layout`, `qgis_render_map`, `qgis_batch_render`.
+
+#### `qgis_project_inspect(max_layers: int = 50, max_fields: int = 30) → ProjectSnapshot`
+
+The project already open, in one read-only call (v1.28, TASK-35). Loads nothing and changes nothing. Before it, the `qgis://project` resource gave at most 10 layers with no fields, sources or layouts, `qgis_project_load` had to load a file first, and `qgis_layer_inspect` takes one file at a time. Most useful in plugin transport before `qgis_batch_render`, `qgis_export_layout` or `qgis_export_atlas`. A new tool rather than a wider `qgis_project_load`, because loading and describing differ in what they change; compound mode reaches it as `qgis_inspect(kind="open_project")`.
+
+```python
+ProjectSnapshot = {
+    "project_path": str,           # "" for a project never saved
+    "title": str,
+    "crs": str,
+    "n_layers": int,               # all of them, also past max_layers
+    "layers": [{                   # Layers-panel order, groups flattened; then layers not in the panel
+        "layer_id": str, "name": str,
+        "type": str,               # vector, raster, mesh, vector_tile, point_cloud, annotation, group, tiled_scene
+        "provider": str,
+        "source": str,             # publicSource(), then redacted again server-side (datasources.redact)
+        "crs": str, "valid": bool,
+        "visible": bool,           # checked, with every parent group checked
+        # vector only:
+        "geometry_type": str, "n_features": int, "n_selected": int,
+        "n_fields": int,           # all of them
+        "fields": [{"name": str, "type": str}],   # the first max_fields
+    }],
+    "layers_truncated": bool,
+    "layouts": [{"name": str, "n_pages": int, "atlas_enabled": bool}],
+    "map_themes": [str],
+    "canvas": {"extent": [xmin, ymin, xmax, ymax], "scale": float, "crs": str} | None,  # plugin transport only
+    "transport": str,
+}
+```
+
+`max_layers` is 1 to 500 and `max_fields` 0 to 500; other values raise `InvalidArgumentError`. A source keeps no password, user, key, token or query string and is cut at 200 characters. An older plugin without `project_snapshot` gets an error that names the restart.
 
 ### Analysis (8)
 
@@ -658,6 +696,13 @@ Chains into: `qgis_make_grid` (pass `extent`), `qgis_spatial_join`, `qgis_aggreg
 
 Execute arbitrary PyQGIS. Try `qgis_expression` first for a calculated column or a filter, and `qgis_recipe` for a reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon. Available in plugin transport (executes in QGIS); in headless transport, runs in the standalone PyQGIS subprocess. `return_vars` lists local variables to capture and return JSON-serialized. Stays available while `allow_python_eval` is true (the default; see §2). When that flag is false, is not a TOML boolean, or `config.toml` cannot be read or parsed, the call raises `PythonEvalDisabledError` and does not run the code. Turning the flag off does not disable `qgis_recipe`.
 
+Crash traps, in the description (TASK-32), each reproduced on QGIS 3.34 in a throwaway subprocess:
+- Keep the object that owns a returned part in a variable. `layer.renderer().ranges()[0].symbol().clone()` segfaulted 3 runs of 3, because the range is freed before `clone()`; `ranges = layer.renderer().ranges()` then `ranges[0].symbol().clone()` survived 3 of 3. `QgsPalLayerSettings().format().buffer()` used after the line crashed, raised, or corrupted the heap.
+- After `setRenderer`, the old renderer and its symbols are freed: using one read freed memory without an error once and raised `RuntimeError` twice. A layer removed from the project raises `RuntimeError` cleanly, so it is not listed.
+- Plugin transport runs eval on QGIS Desktop's GUI thread (the plugin's 25 ms `QTimer`), so a dialog, an event loop or a long loop freezes Desktop. In headless, `QEventLoop().exec_()` ran until the call's deadline stopped the runner (TASK-33). A widget alone did not crash the offscreen runner, so that is not listed.
+
+Mapsuke's other notes (a `qgis._3d` import before 3D APIs, labels on very large polygons hanging a layout export, a pandas datetime case) were not reproduced here and are left out.
+
 ```python
 EvalResult = {
     "stdout": str,
@@ -951,6 +996,8 @@ sim-vs-GPS 500 m figure. The cells come from `qgis_mesh_cells`.
 - `FieldNotFoundError(field, available_fields)` → list available fields in the message
 - `CrsMismatchError(layer_crs, project_crs)` → suggest passing `crs=...`
 - `HeadlessUnavailableError` → suggest installing PyQGIS or switching transport
+- `RenderTimeoutError(command, detail)` → QGIS cancelled a map render at the call's deadline and kept its project; suggest drawing less
+- `HeadlessTimeoutError(command, seconds)` → the headless runner was stopped at the call's deadline and its loaded project is gone; suggest drawing less, reloading the project, or raising `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT`
 
 The mcp-builder skill emphasizes "actionable error messages." Every error message ends with one suggested next tool call.
 
@@ -966,7 +1013,7 @@ Every typed error derives from `QgisMcpWorkflowsError`, which subclasses the SDK
 
 **Idempotency annotations.** All `render_*`, `export_*`, `figures_to_pptx`, and `batch_render` are non-idempotent (they write files). Annotate accordingly. `layer_inspect`, `style_*` (in headless mode, where styling is in-memory) are read-only or idempotent.
 
-**Output discipline.** Every tool that writes a file returns the absolute path in `output_path`. A leading `~` in a tool path is expanded before that resolution (`os.path.abspath` alone leaves the tilde in place). The path is canonical. Every tool that draws a map (`qgis_render_*`, `qgis_render_from_duckdb`, `qgis_compose_layout`, `qgis_compose_panels`, `qgis_export_layout`, `qgis_export_atlas`, `qgis_batch_render`) includes `transport` (`plugin` or `headless`) so a successful figure says which backend drew it. When the written file is an existing PNG under 1.5 MB, the MCP result also includes `ImageContent` so the model can see the figure in the same turn. Oversize / missing / non-PNG outputs stay path-only. Tools do not return a parallel `render_map_base64` payload.
+**Output discipline.** Every tool that writes a file returns the absolute path in `output_path`. A leading `~` in a tool path is expanded before that resolution (`os.path.abspath` alone leaves the tilde in place). The path is canonical. Every tool that draws a map (`qgis_render_*`, `qgis_render_from_duckdb`, `qgis_compose_layout`, `qgis_compose_panels`, `qgis_export_layout`, `qgis_export_atlas`, `qgis_batch_render`) includes `transport` (`plugin` or `headless`) so a successful figure says which backend drew it. When the written file is an existing PNG, the MCP result also includes `ImageContent` so the model can see the figure in the same turn. A PNG up to 1.5 MB is attached as it is. A larger one (a 300 dpi figure often is) gets a scaled copy instead (TASK-31): at most 1568 px on the long edge with its aspect ratio kept, PNG if that fits under 1.5 MB, otherwise JPEG on white, made smaller again until it fits. A text block after the image says the preview is scaled and from what pixel size. The scaling uses Pillow, which the `pptx` extra brings and the server does not require. When Pillow is missing, or the file cannot be scaled, no image is attached and a text block says why. The file on disk is never changed. Missing and non-PNG outputs stay path-only, with no note. Tools do not return a parallel `render_map_base64` payload.
 
 **Logging.** Server logs to `~/.local/share/qgis-mcp-workflows/logs/server-{date}.log`. Plugin logs go to QGIS Message Log under tab `qgis-mcp-workflows`.
 
@@ -1088,7 +1135,7 @@ Resolved during v0.4 (2026-05-01):
 
 15. ~~**Headless launcher discovery**~~ → On Windows, auto-detect `python-qgis-ltr.bat` / `python-qgis.bat` from `M:\QGIS LTR\bin\`, common OSGeo4W roots, and `C:\Program Files\QGIS *\bin\`. Override via `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER`. On Linux/macOS we currently fall back to `sys.executable` and assume PyQGIS is on the active Python's path — needs revisiting if a Linux user reports it.
 
-16. ~~**Subprocess lifecycle**~~ → Lazy-spawn on first dispatch, hold open across the MCP server's lifetime, drain via a `{"type": "shutdown"}` message in `__del__`. `initQgis` costs ~1-2s per spawn, so keeping the process alive is essential. A single `threading.Lock` serializes dispatches — fine for MCP's per-tool-call model.
+16. ~~**Subprocess lifecycle**~~ → Lazy-spawn on first dispatch, hold open across the MCP server's lifetime, drain via a `{"type": "shutdown"}` message in `__del__`. `initQgis` costs ~1-2s per spawn, so keeping the process alive is essential. A single `threading.Lock` serializes dispatches — fine for MCP's per-tool-call model. A call past its deadline stops the runner and the next call spawns a new one (TASK-33, §2 Headless deadline).
 
 Still open after v0.4:
 

@@ -1,6 +1,7 @@
 """Shared helpers for server.py.
 
-Imports only from ``mcp`` and stdlib — no circular-import risk.
+Imports only from ``mcp`` and stdlib — no circular-import risk. Pillow is
+imported lazily for scaled previews and is optional.
 """
 
 from __future__ import annotations
@@ -19,9 +20,14 @@ from typing import Any
 from mcp.types import Annotations, CallToolResult, ImageContent, ResourceLink, TextContent
 from pydantic import BaseModel
 
-# Skip attaching a preview when the PNG is missing, empty, or larger than this.
-# No resampling (no Pillow dep): oversize files stay path-only.
+# A PNG up to this size is attached as it is. A larger one gets a scaled copy
+# under this size (TASK-31), when Pillow is importable.
 PREVIEW_MAX_BYTES = 1_500_000
+# Long edge of a scaled preview. Claude downsizes larger images on input, so a
+# bigger preview would cost bytes and show nothing more.
+PREVIEW_LONG_EDGE = 1568
+# Below this long edge a preview shows too little to be worth attaching.
+PREVIEW_MIN_EDGE = 256
 
 # ---------------------------------------------------------------------------
 # Protocol constants — single source of truth for defaults across all modules
@@ -34,6 +40,21 @@ TIMEOUT_LONG = 60  # seconds — execute_processing, render_map, execute_code, b
 RECV_CHUNK_SIZE = 65536  # bytes per recv/recv_into call
 MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB — plugin-side buffer/message limit
 HEADER_STRUCT = struct.Struct(">I")  # 4-byte big-endian uint32 length prefix
+
+
+
+def render_deadline(call_seconds: float) -> float:
+    """Seconds a render in a call of ``call_seconds`` may take (TASK-34).
+
+    Sent to the plugin as ``deadline_s``. It ends before the transport gives up
+    (the plugin socket's timeout, the headless watchdog), so QGIS cancels the
+    render and answers with a typed error while it still can, and a headless
+    runner keeps its project. The margin is 15 % of the call, at least 2 s and
+    at most 10 s.
+    """
+    margin = min(10.0, max(2.0, 0.15 * call_seconds))
+    return max(1.0, call_seconds - margin)
+
 
 # Sekimoto-lab widescreen (matches 21_decks/_templates/Seki_Lab_Template_latest.pptx)
 SEKILAB_SLIDE_WIDTH = 18288000
@@ -118,31 +139,113 @@ def make_project_response(result: dict) -> list:
     ]
 
 
-def png_preview_content(path: str | None) -> ImageContent | None:
-    """Return MCP image content for an existing PNG under ``PREVIEW_MAX_BYTES``.
+class _NoPreview(Exception):
+    """An oversize PNG could not be scaled; the message says why."""
 
-    Missing / non-PNG / unreadable / oversize paths return ``None`` so FakeExecutor
-    tests (fake ``/tmp/*.png`` paths) keep receiving the Pydantic model unchanged.
+
+def _image_content(data: bytes, mime: str) -> ImageContent:
+    return ImageContent(
+        type="image",
+        data=base64.b64encode(data).decode("ascii"),
+        mimeType=mime,
+        annotations=Annotations(audience=["user", "assistant"], priority=1.0),
+    )
+
+
+def _scaled_preview(path: str) -> tuple[bytes, str, tuple[int, int], tuple[int, int]]:
+    """A copy of the PNG at ``path`` under ``PREVIEW_MAX_BYTES``.
+
+    Returns ``(data, mime, original_px, preview_px)``. Reads the file only.
+    Raises ``_NoPreview`` with the reason when it cannot.
+    """
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise _NoPreview(
+            "Pillow is not installed to scale it (the pptx extra brings it: uv sync --extra pptx)"
+        ) from exc
+    import io
+
+    try:
+        with Image.open(path) as src:
+            original = src.size
+            img = src.copy()
+        # Before the resize: a palette image would be resized with NEAREST.
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA" if "A" in img.mode or "transparency" in img.info else "RGB")
+        img.thumbnail((PREVIEW_LONG_EDGE, PREVIEW_LONG_EDGE), Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        if buf.tell() <= PREVIEW_MAX_BYTES:
+            return buf.getvalue(), "image/png", original, img.size
+
+        # JPEG has no alpha: flatten onto white, the page a figure sits on.
+        if img.mode == "RGBA":
+            flat = Image.new("RGB", img.size, (255, 255, 255))
+            flat.paste(img, mask=img.getchannel("A"))
+            img = flat
+        while True:
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            if buf.tell() <= PREVIEW_MAX_BYTES:
+                return buf.getvalue(), "image/jpeg", original, img.size
+            smaller = (max(1, img.width * 3 // 4), max(1, img.height * 3 // 4))
+            if max(smaller) < PREVIEW_MIN_EDGE:
+                raise _NoPreview(
+                    f"it does not fit the cap even at {img.width}x{img.height} px as JPEG"
+                )
+            img = img.resize(smaller, Image.Resampling.LANCZOS)
+    except _NoPreview:
+        raise
+    except (OSError, ValueError, MemoryError, Image.DecompressionBombError) as exc:
+        raise _NoPreview(f"it could not be scaled ({type(exc).__name__}: {exc})") from exc
+
+
+def png_preview(path: str | None) -> tuple[ImageContent | None, str | None]:
+    """Image content for the PNG at ``path``, and a note when it is scaled or left out.
+
+    - Missing, empty, unreadable or non-PNG path: ``(None, None)``. FakeExecutor
+      tests pass fake ``/tmp/*.png`` paths and keep the Pydantic model.
+    - Up to ``PREVIEW_MAX_BYTES``: the file as it is, no note.
+    - Larger: a scaled copy and a note naming both pixel sizes (TASK-31), or no
+      image and a note saying why.
+
+    The file on disk is only read.
     """
     if not path or not str(path).lower().endswith(".png"):
-        return None
+        return None, None
     try:
         size = os.path.getsize(path)
     except OSError:
-        return None
-    if size <= 0 or size > PREVIEW_MAX_BYTES:
-        return None
+        return None, None
+    if size <= 0:
+        return None, None
+    if size <= PREVIEW_MAX_BYTES:
+        try:
+            with open(path, "rb") as fh:
+                return _image_content(fh.read(), "image/png"), None
+        except OSError:
+            return None, None
+
+    cap_mb = f"{PREVIEW_MAX_BYTES / 1_000_000:g} MB"
     try:
-        with open(path, "rb") as fh:
-            data = base64.b64encode(fh.read()).decode("ascii")
-    except OSError:
-        return None
-    return ImageContent(
-        type="image",
-        data=data,
-        mimeType="image/png",
-        annotations=Annotations(audience=["user", "assistant"], priority=1.0),
+        data, mime, (w0, h0), (w1, h1) = _scaled_preview(str(path))
+    except _NoPreview as why:
+        return None, (
+            f"No preview attached: the PNG is {size / 1_000_000:.1f} MB, over the {cap_mb} "
+            f"preview cap, and {why}. The file on disk is unchanged."
+        )
+    kind = "PNG" if mime == "image/png" else "JPEG"
+    return _image_content(data, mime), (
+        f"The preview is scaled: {w0}x{h0} px ({size / 1_000_000:.1f} MB) shown at {w1}x{h1} px "
+        f"as {kind} to fit the {cap_mb} preview cap. The file on disk is unchanged."
     )
+
+
+def png_preview_content(path: str | None) -> ImageContent | None:
+    """The image half of ``png_preview``: None when nothing is attached."""
+    return png_preview(path)[0]
 
 
 def maybe_preview(result: Any, wrap_structured: bool = False) -> Any:
@@ -157,16 +260,30 @@ def maybe_preview(result: Any, wrap_structured: bool = False) -> Any:
     though the file was written. FastMCP validates ``structuredContent``
     against the model and passes the result through unchanged.
 
+    A scaled or left-out preview adds a text block after the image saying so
+    (TASK-31). It is not in ``structuredContent``, which must match the model.
+
     ``wrap_structured``: FastMCP wraps the structured output of tools whose
     return type is not a single model (the compound tools return a Union) as
     ``{"result": ...}``; the payload must match that schema.
     """
-    img = png_preview_content(getattr(result, "output_path", None))
-    if img is None:
+    img, note = png_preview(getattr(result, "output_path", None))
+    if img is None and note is None:
         return result
     payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    content: list = [TextContent(type="text", text=json.dumps(payload))]
+    if img is not None:
+        content.append(img)
+    if note is not None:
+        content.append(
+            TextContent(
+                type="text",
+                text=note,
+                annotations=Annotations(audience=["assistant"], priority=0.5),
+            )
+        )
     return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps(payload)), img],
+        content=content,
         structuredContent={"result": payload} if wrap_structured else payload,
     )
 

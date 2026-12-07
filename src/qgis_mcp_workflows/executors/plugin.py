@@ -13,11 +13,13 @@ import os
 
 from qgis_mcp_workflows.client import QgisMCPClient
 from qgis_mcp_workflows.errors import (
+    RENDER_DEADLINE_MARKER,
     ExecutorError,
     LayerNotFoundError,
     PluginUnavailableError,
+    RenderTimeoutError,
 )
-from qgis_mcp_workflows.helpers import DEFAULT_HOST, DEFAULT_PORT, TIMEOUT_DEFAULT
+from qgis_mcp_workflows.helpers import DEFAULT_HOST, DEFAULT_PORT, TIMEOUT_DEFAULT, render_deadline
 
 
 class PluginExecutor:
@@ -32,7 +34,10 @@ class PluginExecutor:
         if not client.connect():
             raise PluginUnavailableError(self.host, self.port)
         try:
-            response = client.send_command(command, params or {}, timeout=timeout or TIMEOUT_DEFAULT)
+            seconds = timeout or TIMEOUT_DEFAULT
+            response = client.send_command(
+                command, params or {}, timeout=seconds, deadline_s=render_deadline(seconds)
+            )
         except ConnectionError as err:  # QGIS closed or crashed mid-command
             raise PluginUnavailableError(self.host, self.port) from err
         finally:
@@ -48,6 +53,8 @@ class PluginExecutor:
 
 def _map_error(command: str, message: str) -> Exception:
     """Heuristic: plugin error strings → typed exceptions."""
+    if RENDER_DEADLINE_MARKER in message:
+        return RenderTimeoutError(command, message)
     lowered = message.lower()
     if "not found" in lowered and ("layer" in lowered or "path" in lowered or "file" in lowered):
         return LayerNotFoundError(message)

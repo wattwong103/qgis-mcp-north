@@ -188,6 +188,47 @@ class HeadlessUnavailableError(QgisMcpWorkflowsError):
         )
 
 
+class HeadlessTimeoutError(QgisMcpWorkflowsError):
+    """A headless call outlived its deadline, so the runner was stopped (TASK-33).
+
+    The runner holds the loaded project and the session's layers. Stopping it
+    loses them; the next call starts a fresh runner.
+    """
+
+    def __init__(self, command: str, seconds: float) -> None:
+        super().__init__(
+            f"The headless QGIS runner did not finish {command!r} within {seconds:g} s, so it was stopped. "
+            f"A project it had loaded is gone; the next call starts a fresh runner. "
+            f"Next: retry with less to draw (fewer features or layers, a smaller size or dpi), "
+            f"reload the project with qgis_project_load if the call needs it, or raise the deadline "
+            f"with QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT (seconds, 0 for none) and restart the server."
+        )
+        self.command = command
+        self.seconds = seconds
+
+
+# The plugin's ``RenderDeadlineError`` message starts with this text
+# (``qgis_mcp_workflows_plugin/plugin.py``, which cannot import this module).
+RENDER_DEADLINE_MARKER = "Render cancelled at its deadline"
+
+
+class RenderTimeoutError(QgisMcpWorkflowsError):
+    """QGIS cancelled a map render at the call's deadline (TASK-34).
+
+    Unlike ``HeadlessTimeoutError``, QGIS keeps running: the loaded project and
+    layers stay, and nothing was written for the cancelled render.
+    """
+
+    def __init__(self, command: str, detail: str) -> None:
+        # The plugin's text carries its own Next:; keep one.
+        self.detail = detail.split(" Next:")[0].rstrip(". ")
+        super().__init__(
+            f"{self.detail} ({command!r}). QGIS is still running with the same project. "
+            f"Next: draw less (fewer layers or features, labels off, a smaller size or dpi), then retry."
+        )
+        self.command = command
+
+
 class TransportUnavailableError(QgisMcpWorkflowsError):
     """``transport=auto`` found neither the plugin socket nor a headless launcher.
 
