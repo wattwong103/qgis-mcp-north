@@ -17,57 +17,60 @@ Deliverables:
 - TASK-29 and this handoff;
 - one proposed task per idea.
 
-The rules: nothing implemented, nothing installed, and Mapsuke's code never imported or run.
+Mapsuke's code was never to be imported or run. North then chose not to install it, and asked for all six tasks to be
+done in the same PR ("we can do all tasks and fold into one PR").
 
 ## Done
-- **Where it ran.** A cloud session. The local extracted folder and worktree from the brief were not reachable from
-  it, and neither was the earlier draft. So the release zip was downloaded from the GitHub release `v1.6.2` into a
-  scratch folder outside the repo.
-  - Its sha256 matches the brief (`20c7b48e…f872d`).
-  - Its files match tag `v1.6.2` except the `metadata.txt` version line.
-  - Nothing from it was imported or run. It was read with file tools and grep only.
-- **The leads.** Each one in the brief was checked against the code. All are confirmed, with these nuances:
-  - The 1.6.2 settings dialog always saves skills and connectors as on, so every chat gets Claude Code's built-in
-    tools in `dontAsk` mode with hooks off.
-  - The approval buttons are labelled "Run Auto" and "Run Full auto", and each shows one consent dialog first.
-  - There are 10 `waitForFinished()` calls here, plus 6 layout exports with no deadline.
-- **Found in this repo along the way:**
-  - `HeadlessExecutor.dispatch` ignores `timeout`.
-  - `execute_code` does not catch `SystemExit`; traced in code, not run.
-  - The plugin socket does not check `allow_python_eval`. Noted in the evaluation, with no task.
-- **Ranked ideas**, one proposed task each, all To Do:
-  - TASK-30: `BaseException` in `execute_code`.
-  - TASK-31: scaled previews.
-  - TASK-32: crash notes in `qgis_eval`.
-  - TASK-33: headless deadline.
-  - TASK-34: render deadline and cancel.
-  - TASK-35: project snapshot.
-  - Not proposed: exporting a recipe or replay as a Processing script (reasons in the evaluation).
-- **Verification**, on this branch before the docs were added (Linux, Python 3.12, no QGIS):
-  - `uv run --no-sync pytest tests/ -q`: 982 passed, 103 skipped, 19 deselected.
-  - `uv tool run ruff check src/ tests/`: no findings.
-  - The change is docs and backlog only.
+- **Where it ran.** A cloud session (Linux, Python 3.12). The local extracted folder, the worktree and the earlier
+  draft were not reachable. The release zip came from GitHub release `v1.6.2`; its sha256 matches the brief. It was
+  read with file tools only.
+- **The evaluation.** Every lead was confirmed (see the note). North's decisions and the corrections that came from
+  running the ideas are in its new section, "Decisions and outcome".
+- **The six tasks**, implemented and released as 1.28.0:
+  - TASK-30: `execute_code` catches `BaseException`, so `sys.exit()` in eval no longer ends the runner.
+  - TASK-31: scaled previews above 1.5 MB, with a note. Pillow stays optional.
+  - TASK-32: crash traps in `qgis_eval`'s description, each reproduced on QGIS 3.34.
+  - TASK-33: a headless watchdog stops the runner's process tree at the deadline, and
+    `QGIS_MCP_WORKFLOWS_HEADLESS_TIMEOUT` adjusts it.
+  - TASK-34: map renders cancel at a `deadline_s` sent by the server, then raise `RenderTimeoutError`; QGIS keeps
+    its project.
+  - TASK-35: a new tool, `qgis_project_inspect` (38 tools).
+- **Live QGIS in the container.** PyQGIS 3.34.4 was installed from apt, and the live tests ran with
+  `QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER` pointing at the system Python 3.12. The default `python3` (3.13) has no PyQGIS.
+- **Verification:**
+  - Live: `uv run --no-sync pytest tests/ -q` gave 1134 passed, 7 skipped, 19 deselected.
+  - Without QGIS: 1032 passed, 109 skipped, 19 deselected.
+  - `uv tool run ruff check src/ tests/` found nothing. The plugin has the same ruff findings as `main` at
+    `--target-version py39`.
 
 ## Files changed
-`docs/mapsuke-evaluation.md`, `backlog/tasks/task-29 …` to `task-35 …`, this doc.
+- Docs: `docs/mapsuke-evaluation.md`, `docs/DESIGN.md`, `CLAUDE.md`, `README.md`, `CHANGELOG.md`.
+- Backlog: TASK-29 to TASK-35 and this doc.
+- Code: `qgis_mcp_workflows_plugin/plugin.py`, `src/qgis_mcp_workflows/{errors,helpers,client,server,compound}.py`,
+  and `src/qgis_mcp_workflows/executors/{headless,plugin}.py`.
+- Tests: `tests/test_headless_deadline.py`, `tests/test_render_deadline_live.py` and `tests/test_project_inspect.py`
+  are new; `tests/test_preview.py`, `tests/test_eval.py`, `tests/test_headless_executor.py` and
+  `tests/test_tool_errors.py` changed.
+- Release: `pyproject.toml`, `qgis_mcp_workflows_plugin/metadata.txt` and `uv.lock` are at 1.28.0.
 
 ## Verify next
-1. North reads the risk section and picks one of the three install choices (below).
-2. North keeps or drops TASK-30 to TASK-35 in review. Deleting a task file drops it.
-3. If TASK-30 is kept, its first step is checking on QGIS Desktop what a `SystemExit` from a plugin command does.
+1. QGIS Desktop in plugin transport, after `python install.py` and a QGIS restart:
+   - `qgis_eval("import sys; sys.exit(1)")` returns `executed: false` and QGIS stays open (TASK-30 #3).
+   - A slow render is cancelled before the socket timeout, and QGIS stays responsive (TASK-34 #5). Example: about
+     60k labelled points with "show all labels" at 2500 px.
+   - `qgis_project_inspect()` returns `canvas` (TASK-35 #3).
+2. Windows: `uv run --no-sync pytest tests/test_headless_deadline.py` exercises the `taskkill` path (TASK-33 #4).
+3. TASK-35 #1: keep the new tool, or fold it into a wider `qgis_project_load`.
 
 ## Open questions
-- **Install choice (North):**
-  - don't install;
-  - try it in a separate QGIS 4 profile, with Ask mode on and the skills prompt declined;
-  - install it in the default profile.
-
-  The evaluation recommends not installing for now, or a fixed trial in a separate profile.
+- TASK-34's guard: Qt 5 already stops the socket timer from re-entering `process_server`, so no test tells the guard
+  apart. Keep it as a second line (the current choice), or drop it?
 - `backlog/docs/` has two files with id `doc-8`. Left as is. Renumber one?
-- The repo's `.githooks` are not enabled in the cloud clone this ran in. The branch is not `main`, so they would have
-  passed.
+- The repo's `.githooks` are not enabled in the cloud clone. The branch is not `main`, so they would have passed.
+- The PR passes the 15-file guideline, at North's request.
 
 ## Who owns next
-North: review and merge the PR, answer the install question, keep or drop the proposed tasks.
+North: review and merge PR #58, and run the Desktop and Windows checks above.
 
-Status: DONE (awaiting North's choices). Not run against a live QGIS. The plugin-transport `SystemExit` effect is unverified.
+Status: DONE (awaiting North's review). Live QGIS 3.34 checks passed in the container. QGIS Desktop and Windows were not
+checked.

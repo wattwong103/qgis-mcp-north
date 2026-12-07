@@ -3,6 +3,26 @@
 TASK-29, 2026-12-07. A read-only review of the Mapsuke QGIS plugin against this repo (qgis-mcp-workflows 1.27.0).
 Mapsuke was not installed, imported, or run. The goal was to see what to borrow and what installing it would risk.
 
+## Decisions and outcome (2026-12-07)
+
+- **Install:** North chose not to install Mapsuke.
+- **Ideas:** North kept all six ("we can do all tasks and fold into one PR"). TASK-30 to TASK-35 are implemented in
+  the same PR as this note, and released as 1.28.0. Each task file records which acceptance criteria are met.
+- **What running them changed in this note.** The analysis below is kept as written; these points correct it:
+  - Idea 1: the headless `SystemExit` effect is now run, not only traced. On QGIS 3.34 the runner closed stdout.
+    QGIS Desktop is still unchecked.
+  - Idea 3: the crash notes were reproduced on QGIS 3.34, not on 4.2.2. Two were kept: owner objects held in a
+    variable, and no use of a replaced renderer. The notes about the GUI thread and event loops were kept too.
+    Left out: a removed layer, which raises cleanly; a widget in the offscreen runner, which did not crash; and the
+    notes not reproduced (`qgis._3d`, large-polygon labels, pandas datetimes).
+  - Idea 5: the catch was wrong on Qt 5. Qt does not deliver the socket timer's event again while
+    `process_server` is still running, so a second command waits even without the guard. The guard stays as a
+    second line. The render is cancelled with `job.cancel()` after the deadline, not with `cancelWithoutBlocking()`.
+    Layout exports get no warning, since the hang was not reproduced.
+  - Idea 6: built as a new tool, `qgis_project_inspect`. North can switch to a wider existing call in review.
+- **Not checked:** QGIS Desktop in plugin transport (TASK-30 #3, TASK-34 #5, TASK-35 #3) and Windows (TASK-33 #4). The
+  plugin-transport render test runs the real socket server in a QGIS Python with an event loop, not in Desktop.
+
 ## What was reviewed
 
 - Mapsuke 1.6.2 by MIERUNE Inc., GPL v2, from the QGIS plugin repository. Source: https://github.com/MIERUNE/mapsuke.

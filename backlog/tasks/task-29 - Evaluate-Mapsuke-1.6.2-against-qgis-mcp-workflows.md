@@ -40,6 +40,18 @@ version line. The result is `docs/mapsuke-evaluation.md`:
 - [x] #4 One proposed task per recommended idea (TASK-30 to TASK-35), none implemented in this PR
 - [x] #5 No machine paths, personal settings, hook names or allow rules in the committed files
 - [x] #6 No new pytest failure and no new ruff finding against `main`
-- [ ] #7 North chooses: don't install, try it in a separate QGIS 4 profile (Ask mode on, skills prompt declined), or install it in the default profile
-- [ ] #8 North keeps or drops each proposed task
+- [x] #7 North chooses: don't install, try it in a separate QGIS 4 profile (Ask mode on, skills prompt declined), or install it in the default profile
+- [x] #8 North keeps or drops each proposed task
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+- #7: North chose "Don't install" on 2026-12-07.
+- #8: North kept all six on 2026-12-07: "we can do all tasks and fold into one PR". TASK-30 to TASK-35 are
+  implemented in PR #58 (wattwong103/qgis-mcp-north) and released as 1.28.0. Their task files say which criteria are
+  met; QGIS Desktop and Windows checks are still open.
+- `docs/mapsuke-evaluation.md` gains "Decisions and outcome", which corrects the analysis where running the ideas
+  changed it. The Qt timer finding is one of those corrections (TASK-34).
+- The PR's file count passes the 15-file guideline, at North's request to fold everything into one PR.
+<!-- SECTION:NOTES:END -->

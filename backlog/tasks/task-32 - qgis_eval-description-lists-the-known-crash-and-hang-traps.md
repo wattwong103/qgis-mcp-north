@@ -1,11 +1,10 @@
 ---
 id: TASK-32
 title: qgis_eval description lists the known crash and hang traps
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
-  - proposed
   - eval
 dependencies: []
 priority: medium
@@ -15,7 +14,7 @@ ordinal: 32000
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
-Proposed by TASK-29 (`docs/mapsuke-evaluation.md`, idea 3). Not started. North keeps or drops it.
+Proposed by TASK-29 (`docs/mapsuke-evaluation.md`, idea 3). Kept by North on 2026-12-07 ("we can do all tasks and fold into one PR") and implemented in PR #58 (wattwong103/qgis-mcp-north).
 
 `qgis_eval`'s description (`src/qgis_mcp_workflows/server.py:4975-5003`) does not say which PyQGIS patterns crash
 or freeze QGIS. In plugin transport, a crash takes North's Desktop session with it. Mapsuke's system prompt lists such
@@ -39,9 +38,29 @@ Files: `src/qgis_mcp_workflows/server.py` (`qgis_eval` docstring), `docs/DESIGN.
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 `qgis_eval`'s description lists the traps that were confirmed, in our own words, in at most about 100 extra words
-- [ ] #2 The PR records how each note was confirmed (a live run or a QGIS documentation reference)
-- [ ] #3 `docs/DESIGN.md` §4 matches the description
-- [ ] #4 A test fails if the notes are removed
-- [ ] #5 Checklist: no new pytest failure and no new ruff finding against `main`
+- [x] #1 `qgis_eval`'s description lists the traps that were confirmed, in our own words, in at most about 100 extra words
+- [x] #2 The PR records how each note was confirmed (a live run or a QGIS documentation reference)
+- [x] #3 `docs/DESIGN.md` §4 matches the description
+- [x] #4 A test fails if the notes are removed
+- [x] #5 Checklist: no new pytest failure and no new ruff finding against `main`
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Implemented on `chore/mapsuke-evaluation`, commit "docs: TASK-32 ...". 92 words added to the description.
+Checked on QGIS 3.34.4 (Linux container), each in a throwaway subprocess, not on QGIS 4.2.2: the Mac was not reachable
+from the cloud session. The runs are recorded in DESIGN.md §4 and in PR #58.
+- Kept, reproduced:
+  - `layer.renderer().ranges()[0].symbol().clone()` segfaulted 3 of 3; the ranges held in a variable survived 3 of 3.
+  - `QgsPalLayerSettings().format().buffer()` used after the line crashed once, raised once and aborted on heap
+    corruption once.
+  - The old renderer after `setRenderer` read freed memory once without an error and raised `RuntimeError` twice.
+  - `QEventLoop().exec_()` in eval ran until the call's deadline (TASK-33). In Desktop, eval runs on the GUI thread
+    through the plugin's 25 ms QTimer.
+- Left out, not reproduced:
+  - A removed layer: it raises `RuntimeError` cleanly.
+  - A widget in the offscreen runner: no crash.
+  - `qgis._3d`, labels on large polygons, pandas datetimes: not tried.
+- #4: `tests/test_eval.py::test_description_lists_the_confirmed_crash_traps` checks the description and DESIGN.md.
+<!-- SECTION:NOTES:END -->
