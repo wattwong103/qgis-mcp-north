@@ -3,6 +3,28 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v1.29.0 — 2026-12-17 — field summary, key join, raster sample, nearest, erase
+
+### Added
+
+- `qgis_field_summary`: min, max, sum, mean, and population stdev of one field
+  on a file, or distinct values when the field is text. The open project is
+  unchanged. Upstream `get_field_statistics` needs a layer already in QGIS.
+- `qgis_attribute_join`: copy a CSV or table onto points, lines, or polygons
+  by a shared key and write GeoPackage or GeoJSON. `13101` matches `13101.0`.
+  The first row for a key wins. Upstream `add_table_join` only joins inside
+  the open project.
+- `qgis_sample_raster`: write each point with the raster value under it.
+  Sampling uses the raster CRS; the file stays in the point CRS.
+- `qgis_nearest`: copy the nearest feature and the distance in metres.
+  A geographic layer is measured in a projected CRS and written back in the
+  source CRS. `qgis_spatial_join` still has no nearest predicate.
+- `qgis_erase`: drop the part of each feature inside a polygon mask.
+  `qgis_clip` still keeps the inside.
+
+Full mode only. No Processing. Calls that omit arguments on tools that
+already existed dispatch the same body as before.
+
 ## v1.28.1 — 2026-12-17 — Mac and Windows launcher and install
 
 ### Fixed

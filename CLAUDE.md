@@ -4,10 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-`qgis-mcp-workflows` (v1.28.1) is a focused fork of `nkarasiak/qgis-mcp` for transportation-research figure pipelines (PFLOW, GUFM). Renamed from `qgis-mcp-north` in v1.1.0 to put the fork's positioning (workflow tools, not 51 PyQGIS primitives) in the name. It exposes QGIS to Claude over MCP via **two transports**: a TCP-socket plugin running in QGIS Desktop, and a long-lived PyQGIS subprocess (headless mode) for cron / CI / unattended renders. The fork rationale, full tool surface, response shapes, error model, and roadmap live in [`docs/DESIGN.md`](docs/DESIGN.md) — that document is the spec; if code disagrees with it, update the doc first.
+`qgis-mcp-workflows` (v1.29.0) is a focused fork of `nkarasiak/qgis-mcp` for transportation-research figure pipelines (PFLOW, GUFM). Renamed from `qgis-mcp-north` in v1.1.0 to put the fork's positioning (workflow tools, not 51 PyQGIS primitives) in the name. It exposes QGIS to Claude over MCP via **two transports**: a TCP-socket plugin running in QGIS Desktop, and a long-lived PyQGIS subprocess (headless mode) for cron / CI / unattended renders. The fork rationale, full tool surface, response shapes, error model, and roadmap live in [`docs/DESIGN.md`](docs/DESIGN.md) — that document is the spec; if code disagrees with it, update the doc first.
 
 Key differences from upstream:
-- 37 workflow tools + 1 escape hatch (`qgis_eval`), not 51 PyQGIS-mirroring tools.
+- 42 workflow tools + 1 escape hatch (`qgis_eval`), not 51 PyQGIS-mirroring tools.
 - Two transports: `plugin` (TCP socket → running QGIS) and `headless` (PyQGIS subprocess), selected via `--transport=auto|plugin|headless`.
 - Plugin folder: `qgis_mcp_workflows_plugin/`. Python package: `qgis-mcp-workflows` (importable as `qgis_mcp_workflows`). Default socket port: **9877** (vs upstream 9876). Both servers can run side-by-side.
 
@@ -85,13 +85,14 @@ uv tool run ruff check src/ tests/
 | `QGIS_MCP_WORKFLOWS_ALLOW_PYTHON_EVAL` | (unset) | `1` enables `qgis_eval`; `0` or any other non-blank value refuses it. Overrides `allow_python_eval` in `config.toml` (default true). A `config.toml` that cannot be used, a non-boolean key, or the key inside a `[table]` refuses eval unless this is `1`. No CLI flag. Does not disable `qgis_recipe` |
 | `QGIS_MCP_WORKFLOWS_RECIPE_DIR` | (off) | User recipe JSON directory. Overrides `recipe_dir` in `config.toml`. Empty, `0`, `off`, or `false` leaves user recipes off |
 
-## MCP Tools (38 total as of v1.28; 5 grouped tools in compound mode. See `docs/DESIGN.md` §4 for full signatures.)
+## MCP Tools (43 total as of v1.29; 5 grouped tools in compound mode. See `docs/DESIGN.md` §4 for full signatures.)
 
 | Tool | Status | Notes |
 |---|---|---|
 | `qgis_ping` | ✅ v1.7 | Liveness: `{pong, transport}` against plugin or headless |
 | `qgis_diagnose` | ✅ v1.7 | Stack health + plugin/server version match + `config_file` check (TASK-27) |
 | `qgis_layer_inspect` | ✅ v0.3 | Read-only metadata; loads + removes transiently |
+| `qgis_field_summary` | ✅ v1.29 | Min/max/mean/stdev or distinct values of one field on a file. Full mode only. |
 | `qgis_load_layer` | ✅ v0.3 / v0.4 | `crs=` override (v0.4) wired through `set_layer_crs` with rollback |
 | `qgis_project_load` | ✅ v0.5 | Loads .qgz; returns layers + layouts; stateful (subsequent `export_layout`/`batch_render` reuse the loaded project) |
 | `qgis_project_inspect` | ✅ v1.28 | Read-only snapshot of the project already open (TASK-35): layers in Layers-panel order with id, type, provider, redacted source, CRS, validity, visibility; vector geometry, feature/selection counts and fields; layouts with page counts and atlas state; map themes; the canvas view in plugin transport only. `max_layers` (50) and `max_fields` (30) caps are reported. Plugin handler `project_snapshot`. Compound: `qgis_inspect(kind="open_project")`. |
@@ -119,6 +120,10 @@ uv tool run ruff check src/ tests/
 | `qgis_dissolve` | ✅ v1.23 | One feature, or one feature per field value. Full mode only. |
 | `qgis_clip` | ✅ v1.23 | Cut points, lines, or polygons to a polygon study area. Full mode only. |
 | `qgis_voronoi` | ✅ v1.23 | Voronoi polygons via `QgsGeometry.voronoiDiagram`, the same call as the catchment PNG. The PNG tool stays. Full mode only. |
+| `qgis_attribute_join` | ✅ v1.29 | Join a CSV or table onto a layer by key and write GeoPackage/GeoJSON. Full mode only. |
+| `qgis_sample_raster` | ✅ v1.29 | Raster value at each point, written back in the point CRS. Full mode only. |
+| `qgis_nearest` | ✅ v1.29 | Nearest feature plus distance in metres. Full mode only. |
+| `qgis_erase` | ✅ v1.29 | Cut out the part of each feature inside a polygon mask. Full mode only. |
 | `qgis_make_grid` | ✅ v1.25 | Metre fishnet of square polygons over an extent. Cells align to the CRS origin; `cell_id` is the join field. Does not replace `assets/zones_mesh_l3.gpkg`. Full mode only. |
 | `qgis_mesh_cells` | ✅ v1.27 | One polygon per JIS X 0410 code in a CSV column (8 digits = 1 km, 9 = 500 m; one level per file), exact rectangles on EPSG:6668. Key field = the code text, so `qgis_compose_panels(join_field=mesh_field)` joins the same CSV. Codes are text: `533946113.0` refused. Twin decoder `jismesh.py` pinned to PFLOW `spatial_bin` and GUFM `mobility.vocab`. Full mode only. |
 | `qgis_expression` | ✅ v1.19 | Calculated column and/or filter from a QGIS expression; writes GeoPackage/GeoJSON. Built-ins only (`env` refused). Full mode only. |

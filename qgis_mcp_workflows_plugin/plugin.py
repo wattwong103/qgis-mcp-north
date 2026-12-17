@@ -400,6 +400,11 @@ class QgisMCPServer(QObject):
                 "dissolve": self.dissolve,
                 "clip": self.clip,
                 "voronoi": self.voronoi,
+                "field_summary": self.field_summary,
+                "attribute_join": self.attribute_join,
+                "sample_raster": self.sample_raster,
+                "nearest": self.nearest,
+                "erase": self.erase,
                 "make_grid": self.make_grid,
                 "mesh_cells": self.mesh_cells,
                 "run_recipe": self.run_recipe,
@@ -5802,6 +5807,582 @@ class QgisMCPServer(QObject):
             return geom.asPoint()
         except Exception:
             return None
+
+    def _load_table(self, path, name):
+        """Open a vector layer or a CSV table. Does not add it to the project."""
+        from .tableops import delimited_csv_uri
+
+        layer = QgsVectorLayer(path, name, "ogr")
+        if layer.isValid() and layer.fields().count() > 0:
+            return layer
+        ext = os.path.splitext(path)[1].lower()
+        if ext != ".csv":
+            raise Exception("LAYER_NOT_FOUND: %s" % path)
+        uri = delimited_csv_uri(os.path.abspath(path))
+        layer = QgsVectorLayer(uri, name, "delimitedtext")
+        if not layer.isValid() or layer.fields().count() == 0:
+            raise Exception("LAYER_NOT_FOUND: %s" % path)
+        return layer
+
+    def _layer_rows(self, layer, field):
+        from .tableops import field_missing_detail, join_key
+
+        names = [item.name() for item in layer.fields()]
+        if field not in names:
+            raise Exception(field_missing_detail(field, names))
+        feats = []
+        keys = []
+        for feat in layer.getFeatures():
+            feats.append(feat)
+            keys.append(join_key(self._plain_value(feat[field])))
+        return feats, keys, names
+
+    def _copy_plan(self, join_layer, join_names, copy_fields, target_names, prefix):
+        from .tableops import field_missing_detail, joined_names
+
+        if copy_fields:
+            missing = [name for name in copy_fields if name not in join_names]
+            if missing:
+                raise Exception(field_missing_detail(missing[0], join_names))
+            copy_names = list(copy_fields)
+        else:
+            copy_names = list(join_names)
+        return copy_names, joined_names(copy_names, target_names, prefix or "")
+
+    def field_summary(self, path, field):
+        """Numeric or distinct summary of one field. Does not touch the project or iface."""
+        from .tableops import (
+            SUMMARY_LIST_LIMIT,
+            field_missing_detail,
+            field_too_many_detail,
+            summarize_numeric,
+            summarize_values,
+        )
+
+        layer = self._load_table(path, "_field_summary")
+        names = [item.name() for item in layer.fields()]
+        if field not in names:
+            raise Exception(field_missing_detail(field, names))
+        numeric = False
+        try:
+            numeric = bool(layer.fields().field(field).isNumeric())
+        except Exception:
+            numeric = False
+        try:
+            n_known = int(layer.featureCount())
+        except Exception:
+            n_known = -1
+
+        def _values():
+            for feat in layer.getFeatures():
+                yield self._plain_value(feat[field])
+
+        if numeric:
+            summary = summarize_numeric(_values())
+        elif n_known < 0 or n_known <= SUMMARY_LIST_LIMIT:
+            summary = summarize_values(_values())
+        else:
+            raise Exception(field_too_many_detail(n_known))
+        summary["field"] = field
+        summary["geometry_type"] = self._geom_label(layer)
+        summary["crs"] = self._crs_label(layer)
+        return summary
+
+    def attribute_join(
+        self,
+        target_path,
+        join_path,
+        output_path,
+        target_field,
+        join_field,
+        join_fields=None,
+        prefix="",
+        keep_unmatched=True,
+    ):
+        """Copy table attributes onto features by a shared key. Does not touch iface.
+
+        The first table row for a key wins. The open project is unchanged.
+        """
+        from .tableops import attr_join_empty_detail, attr_join_geometry_detail, match_keys, sample_keys, table_index
+
+        target = self._load_vector(target_path, "_attr_target")
+        table = self._load_table(join_path, "_attr_join")
+        geom_label = self._geom_label(target)
+        crs_label = self._crs_label(target)
+        if geom_label not in ("point", "line", "polygon"):
+            raise Exception(attr_join_geometry_detail(geom_label, crs_label))
+        target_feats, target_keys, target_names = self._layer_rows(target, target_field)
+        join_feats, join_keys, join_names = self._layer_rows(table, join_field)
+        copy_names, out_names = self._copy_plan(table, join_names, join_fields, target_names, prefix)
+        index, n_duplicate = table_index(join_keys)
+        rows, n_matched = match_keys(target_keys, index)
+        n_target = len(target_feats)
+        if n_matched == 0:
+            raise Exception(
+                attr_join_empty_detail(
+                    n_target,
+                    len(join_feats),
+                    target_field,
+                    join_field,
+                    sample_keys(target_keys),
+                    sample_keys(join_keys),
+                )
+            )
+        out_fields = QgsFields()
+        for item in target.fields():
+            out_fields.append(QgsField(item))
+        for src_name, out_name in zip(copy_names, out_names):
+            copied = QgsField(table.fields().field(src_name))
+            copied.setName(out_name)
+            out_fields.append(copied)
+        wkb = QgsWkbTypes.displayString(target.wkbType()) or "Point"
+        out = QgsVectorLayer(
+            "%s?crs=%s" % (wkb, target.crs().authid() or "EPSG:4326"),
+            "attribute_join",
+            "memory",
+        )
+        provider = out.dataProvider()
+        provider.addAttributes(out_fields.toList())
+        out.updateFields()
+        written = []
+        for feat, row in zip(target_feats, rows):
+            if row is None and not keep_unmatched:
+                continue
+            feature = QgsFeature(out.fields())
+            attrs = list(feat.attributes())
+            if row is None:
+                attrs.extend([None] * len(copy_names))
+            else:
+                source = join_feats[row]
+                for name in copy_names:
+                    attrs.append(source[name])
+            feature.setAttributes(attrs)
+            geom = feat.geometry()
+            if geom is not None and not geom.isEmpty():
+                feature.setGeometry(QgsGeometry(geom))
+            written.append(feature)
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_target": n_target,
+            "n_join": len(join_feats),
+            "n_matched": n_matched,
+            "n_unmatched": n_target - n_matched,
+            "n_output": len(written),
+            "n_duplicate_keys": n_duplicate,
+            "joined_fields": out_names,
+            "target_field": target_field,
+            "join_field": join_field,
+        }
+
+    def _split_sample(self, sampled):
+        if isinstance(sampled, tuple) and len(sampled) >= 2:
+            first, second = sampled[0], sampled[1]
+            if isinstance(second, bool):
+                return first, second
+            if isinstance(first, bool):
+                return second, first
+            return first, True
+        if isinstance(sampled, (int, float)) and not isinstance(sampled, bool):
+            return sampled, True
+        return None, False
+
+    def _raster_sample(self, provider, point, band, nodata):
+        xy = point if isinstance(point, QgsPointXY) else QgsPointXY(point)
+        value, ok = None, False
+        try:
+            value, ok = self._split_sample(provider.sample(xy, int(band)))
+        except Exception:
+            ok = False
+        if not ok:
+            try:
+                from qgis.core import QgsRaster
+
+                found = provider.identify(xy, QgsRaster.IdentifyFormatValue)
+                if found is not None and found.isValid():
+                    results = found.results()
+                    raw = None
+                    if hasattr(results, "get"):
+                        raw = results.get(int(band))
+                        if raw is None:
+                            raw = results.get(str(int(band)))
+                    if raw is not None:
+                        value = raw
+                        ok = True
+            except Exception:
+                ok = False
+        if not ok or value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number == float("inf") or number == float("-inf"):
+            return None
+        if nodata is not None:
+            try:
+                if number == float(nodata):
+                    return None
+            except (TypeError, ValueError):
+                pass
+        return number
+
+    def sample_raster(self, points_path, raster_path, output_path, band=1, field_name="raster_value"):
+        """Write each point with the raster value under it. Does not touch iface.
+
+        Geometries stay in the point layer's CRS. Sampling is done in the raster CRS.
+        A multipart point uses its first vertex.
+        """
+        from .aggregate import unique_field_name
+        from .tableops import (
+            SAMPLE_LIMIT,
+            sample_band_detail,
+            sample_empty_detail,
+            sample_geometry_detail,
+            sample_too_many_detail,
+        )
+
+        points = self._load_vector(points_path, "_sample_points")
+        geom_label = self._geom_label(points)
+        points_crs = self._crs_label(points)
+        if geom_label != "point":
+            raise Exception(sample_geometry_detail(geom_label, points_crs))
+        raster = QgsRasterLayer(raster_path, "_sample_raster")
+        if not raster.isValid():
+            raise Exception("LAYER_NOT_FOUND: %s" % raster_path)
+        raster_crs = self._crs_label(raster)
+        try:
+            n_bands = int(raster.bandCount())
+        except Exception:
+            n_bands = 0
+        try:
+            band_no = int(band)
+        except (TypeError, ValueError):
+            band_no = 0
+        if band_no < 1 or band_no > n_bands:
+            raise Exception(sample_band_detail(band, n_bands, raster_crs))
+        try:
+            n_known = int(points.featureCount())
+        except Exception:
+            n_known = -1
+        if n_known > SAMPLE_LIMIT:
+            raise Exception(sample_too_many_detail(n_known))
+        provider = raster.dataProvider()
+        nodata = None
+        try:
+            if provider.sourceHasNoDataValue(band_no):
+                nodata = provider.sourceNoDataValue(band_no)
+        except Exception:
+            nodata = None
+        xform = None
+        try:
+            same = points.crs() == raster.crs()
+        except Exception:
+            same = False
+        if not same:
+            xform = QgsCoordinateTransform(points.crs(), raster.crs(), QgsProject.instance())
+        names = [item.name() for item in points.fields()]
+        out_name = unique_field_name(field_name or "raster_value", names)
+        out = self._geometry_memory(points, "sampled", self._multi_wkb(points, "MultiPoint"))
+        out.dataProvider().addAttributes([QgsField(out_name, QVariant.Double)])
+        out.updateFields()
+        written = []
+        n_with = 0
+        n_input = 0
+        for feat in points.getFeatures():
+            n_input += 1
+            if n_input > SAMPLE_LIMIT:
+                raise Exception(sample_too_many_detail(n_input))
+            value = None
+            xy = None
+            geom = feat.geometry()
+            if geom is not None and not geom.isEmpty():
+                raw = self._feature_point(geom)
+                if raw is not None:
+                    xy = QgsPointXY(raw)
+                    if xform is not None:
+                        try:
+                            xy = xform.transform(xy)
+                        except Exception:
+                            xy = None
+            if xy is not None:
+                value = self._raster_sample(provider, xy, band_no, nodata)
+            if value is not None:
+                n_with += 1
+            feature = QgsFeature(out.fields())
+            attrs = list(feat.attributes())
+            attrs.append(value)
+            feature.setAttributes(attrs)
+            if geom is not None and not geom.isEmpty():
+                feature.setGeometry(self._force_multi(QgsGeometry(geom)))
+            written.append(feature)
+        if n_with == 0:
+            raise Exception(sample_empty_detail(n_input, points_crs, raster_crs, band_no))
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_input": n_input,
+            "n_with_value": n_with,
+            "n_nodata": n_input - n_with,
+            "field_name": out_name,
+            "band": band_no,
+            "points_crs": points_crs,
+            "raster_crs": raster_crs,
+        }
+
+    def _measure_plan(self, layer):
+        from .geometry import plan_buffer
+
+        crs_label = self._crs_label(layer)
+        crs = layer.crs()
+        geographic = False
+        unit = "unknown"
+        lon, lat = None, None
+        if crs is not None and crs.isValid():
+            try:
+                geographic = bool(crs.isGeographic())
+            except Exception:
+                geographic = False
+            unit = self._distance_unit_key(crs)
+            lon, lat = self._centroid_lonlat(layer, crs)
+        return plan_buffer(crs_label, geographic, unit, lon, lat), crs_label
+
+    def _to_measure(self, geom, xform):
+        if geom is None or geom.isEmpty():
+            return None
+        moved = QgsGeometry(geom)
+        if xform is not None:
+            try:
+                moved.transform(xform)
+            except Exception:
+                return None
+        if moved.isEmpty():
+            return None
+        return moved
+
+    def nearest(
+        self,
+        target_path,
+        join_path,
+        output_path,
+        max_distance_m=None,
+        join_fields=None,
+        prefix="",
+        keep_unmatched=True,
+        distance_field="distance_m",
+    ):
+        """Copy the nearest join feature onto each target. Distance is metres.
+
+        Does not touch iface. Ties keep the earliest join feature. Lines and
+        polygons use geometry distance, which is 0 when they intersect.
+        """
+        from .aggregate import unique_field_name
+        from .tableops import (
+            nearest_crs_detail,
+            nearest_empty_detail,
+            nearest_geometry_detail,
+            nearest_too_many_detail,
+            pairs_exceed,
+            pick_nearest,
+        )
+
+        target = self._load_vector(target_path, "_near_target")
+        join = self._load_vector(join_path, "_near_join")
+        t_geom = self._geom_label(target)
+        j_geom = self._geom_label(join)
+        t_crs = self._crs_label(target)
+        j_crs = self._crs_label(join)
+        if t_geom not in ("point", "line", "polygon") or j_geom not in ("point", "line", "polygon"):
+            raise Exception(nearest_geometry_detail(t_geom, t_crs, j_geom, j_crs))
+        plan, _crs = self._measure_plan(target)
+        if plan is None:
+            raise Exception(nearest_crs_detail(t_crs))
+        measure_crs, metres_per_unit, _reproject = plan
+        measure = QgsCoordinateReferenceSystem(measure_crs)
+        if not measure.isValid():
+            raise Exception(nearest_crs_detail(t_crs))
+
+        def _xform(layer):
+            try:
+                if layer.crs() == measure:
+                    return None
+            except Exception:
+                pass
+            return QgsCoordinateTransform(layer.crs(), measure, QgsProject.instance())
+
+        join_feats = []
+        join_geoms = []
+        j_xform = _xform(join)
+        for feat in join.getFeatures():
+            moved = self._to_measure(feat.geometry(), j_xform)
+            if moved is None:
+                continue
+            join_feats.append(feat)
+            join_geoms.append(moved)
+        try:
+            n_target = int(target.featureCount())
+        except Exception:
+            n_target = -1
+        n_join = int(join.featureCount())
+        cap = None if max_distance_m is None or max_distance_m == "" else float(max_distance_m)
+        if not join_geoms:
+            raise Exception(nearest_empty_detail(n_target, n_join, t_crs, j_crs, cap))
+        if pairs_exceed(n_target, len(join_geoms)):
+            raise Exception(nearest_too_many_detail(n_target, len(join_geoms)))
+        join_names = [item.name() for item in join.fields()]
+        target_names = [item.name() for item in target.fields()]
+        copy_names, out_names = self._copy_plan(join, join_names, join_fields, target_names, prefix)
+        dist_name = unique_field_name(distance_field or "distance_m", list(target_names) + list(out_names))
+        out_fields = QgsFields()
+        for item in target.fields():
+            out_fields.append(QgsField(item))
+        for src_name, out_name in zip(copy_names, out_names):
+            copied = QgsField(join.fields().field(src_name))
+            copied.setName(out_name)
+            out_fields.append(copied)
+        out_fields.append(QgsField(dist_name, QVariant.Double))
+        wkb = QgsWkbTypes.displayString(target.wkbType()) or "Point"
+        out = QgsVectorLayer(
+            "%s?crs=%s" % (wkb, target.crs().authid() or "EPSG:4326"),
+            "nearest",
+            "memory",
+        )
+        provider = out.dataProvider()
+        provider.addAttributes(out_fields.toList())
+        out.updateFields()
+        t_xform = _xform(target)
+        factor = float(metres_per_unit)
+        written = []
+        n_matched = 0
+        seen = 0
+        n_join_geom = len(join_geoms)
+        for feat in target.getFeatures():
+            seen += 1
+            if pairs_exceed(seen, n_join_geom):
+                raise Exception(nearest_too_many_detail(seen, n_join_geom))
+            moved = self._to_measure(feat.geometry(), t_xform)
+            dists = []
+            if moved is None:
+                dists = [None] * len(join_geoms)
+            else:
+                for other in join_geoms:
+                    try:
+                        dists.append(float(moved.distance(other)) * factor)
+                    except Exception:
+                        dists.append(None)
+            index, distance = pick_nearest([dists], cap)[0]
+            if index is None and not keep_unmatched:
+                continue
+            if index is not None:
+                n_matched += 1
+            feature = QgsFeature(out.fields())
+            attrs = list(feat.attributes())
+            if index is None:
+                attrs.extend([None] * len(copy_names))
+                attrs.append(None)
+            else:
+                source = join_feats[index]
+                for name in copy_names:
+                    attrs.append(source[name])
+                attrs.append(distance)
+            feature.setAttributes(attrs)
+            geom = feat.geometry()
+            if geom is not None and not geom.isEmpty():
+                feature.setGeometry(QgsGeometry(geom))
+            written.append(feature)
+        if n_matched == 0:
+            raise Exception(nearest_empty_detail(seen, n_join, t_crs, j_crs, cap))
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_target": seen,
+            "n_join": n_join,
+            "n_matched": n_matched,
+            "n_unmatched": seen - n_matched,
+            "n_output": len(written),
+            "distance_field": dist_name,
+            "measure_crs": measure_crs,
+            "max_distance_m": cap,
+            "joined_fields": out_names,
+        }
+
+    def erase(self, path, overlay_path, output_path):
+        """Drop the parts of each feature that fall in the overlay polygons.
+
+        A feature that misses the overlay is kept whole. Does not touch iface.
+        """
+        from .geometry import clip_roles_ok
+        from .tableops import erase_empty_detail, erase_geometry_detail
+
+        src = self._load_vector(path, "_erase_in")
+        overlay = self._load_vector(overlay_path, "_erase_overlay")
+        src_geom = self._geom_label(src)
+        over_geom = self._geom_label(overlay)
+        src_crs = self._crs_label(src)
+        over_crs = self._crs_label(overlay)
+        if not clip_roles_ok(src_geom, over_geom):
+            raise Exception(erase_geometry_detail(src_geom, src_crs, over_geom, over_crs))
+        same_crs = False
+        try:
+            same_crs = overlay.crs() == src.crs()
+        except Exception:
+            same_crs = False
+        overlay_work = overlay
+        if not same_crs:
+            overlay_work = self._memory_copy(overlay, "_erase_overlay_reproj", dest_crs=src.crs())
+        parts = []
+        for feat in overlay_work.getFeatures():
+            geom = feat.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            parts.append(QgsGeometry(geom))
+        n_input = int(src.featureCount())
+        n_overlay = int(overlay.featureCount())
+        mask = self._union_geometries(parts)
+        if src_geom == "line":
+            fallback = "MultiLineString"
+        elif src_geom == "point":
+            fallback = "MultiPoint"
+        else:
+            fallback = "MultiPolygon"
+        out = self._geometry_memory(src, "erased", self._multi_wkb(src, fallback))
+        written = []
+        geom_type = src.geometryType()
+        for feat in src.getFeatures():
+            geom = feat.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            if mask is None:
+                cut = QgsGeometry(geom)
+            else:
+                try:
+                    hits = geom.intersects(mask)
+                except Exception:
+                    hits = False
+                if not hits:
+                    cut = QgsGeometry(geom)
+                else:
+                    try:
+                        cut = geom.difference(mask)
+                    except Exception:
+                        continue
+            cut = self._same_type_parts(cut, geom_type)
+            cut = self._force_multi(cut)
+            if cut is None:
+                continue
+            feature = QgsFeature(out.fields())
+            feature.setAttributes(list(feat.attributes()))
+            feature.setGeometry(cut)
+            written.append(feature)
+        if not written:
+            raise Exception(erase_empty_detail(n_input, src_geom, src_crs, n_overlay, over_crs))
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_input": n_input,
+            "n_overlay": n_overlay,
+            "n_output": len(written),
+        }
 
     def buffer(self, path, output_path, distance_m):
         """Buffer every feature. Geographic layers are measured in a projected CRS.
