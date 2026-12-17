@@ -106,6 +106,74 @@ def test_env_override_still_wins(monkeypatch, on_macos):
     assert HeadlessExecutor._resolve_launcher() == __file__
 
 
+def test_finds_qgis_ltr_in_the_user_applications_folder(monkeypatch, on_macos):
+    """A non-admin drag-install lands in ~/Applications, which Launch Services
+    sees and /Applications probes do not."""
+    home_ltr = os.path.expanduser("~/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3")
+    _fake_fs(monkeypatch, home_ltr)
+    assert HeadlessExecutor._resolve_launcher() == home_ltr
+
+
+def test_user_applications_ltr_beats_system_current_release(monkeypatch, on_macos):
+    """LTR is probed before the current release, in both application folders."""
+    home_ltr = os.path.expanduser("~/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3")
+    _fake_fs(monkeypatch, CURRENT, home_ltr)
+    assert HeadlessExecutor._resolve_launcher() == home_ltr
+
+
+def test_qgis4_higher_minor_beats_lexicographic_order(monkeypatch, on_macos):
+    """``4_2_2`` sorts after ``4_10_0`` as text. The newer bundle must win."""
+    older = "/Applications/QGIS-final-4_2_2.app/Contents/MacOS/python"
+    newer = "/Applications/QGIS-final-4_10_0.app/Contents/MacOS/python"
+    _fake_fs(monkeypatch, older, newer)
+    assert HeadlessExecutor._resolve_launcher() == newer
+
+
+def test_newer_user_applications_beats_older_system_bundle(monkeypatch, on_macos):
+    """A glob must not return on the first folder. ``~/Applications`` can be newer."""
+    older = "/Applications/QGIS-final-4_2_2.app/Contents/MacOS/python"
+    newer = os.path.expanduser("~/Applications/QGIS-final-4_10_0.app/Contents/MacOS/python")
+    _fake_fs(monkeypatch, older, newer)
+    assert HeadlessExecutor._resolve_launcher() == newer
+
+
+def test_same_unversioned_name_prefers_system_applications(monkeypatch, on_macos):
+    system = "/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3"
+    home = os.path.expanduser("~/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3")
+    _fake_fs(monkeypatch, home, system)
+    assert HeadlessExecutor._resolve_launcher() == system
+
+
+def test_qgis4_ltr_beats_a_versioned_final(monkeypatch, on_macos):
+    """QGIS 4 LTR has ``Contents/MacOS/python``, not ``bin/python3``."""
+    ltr = "/Applications/QGIS-LTR.app/Contents/MacOS/python"
+    final = "/Applications/QGIS-final-4_4_0.app/Contents/MacOS/python"
+    _fake_fs(monkeypatch, final, ltr)
+    assert HeadlessExecutor._resolve_launcher() == ltr
+
+
+def test_dated_nightly_does_not_beat_a_real_version(monkeypatch, on_macos):
+    nightly = "/Applications/QGIS-nightly-20261217.app/Contents/MacOS/python"
+    stable = "/Applications/QGIS-final-4_4_0.app/Contents/MacOS/python"
+    _fake_fs(monkeypatch, nightly, stable)
+    assert HeadlessExecutor._resolve_launcher() == stable
+
+
+def test_versionless_nightly_is_used_when_it_is_the_only_bundle(monkeypatch, on_macos):
+    nightly = "/Applications/QGIS-nightly.app/Contents/MacOS/python"
+    _fake_fs(monkeypatch, nightly)
+    assert HeadlessExecutor._resolve_launcher() == nightly
+
+
+def test_user_applications_path_with_spaces_and_unicode(monkeypatch, tmp_path, on_macos):
+    home = tmp_path / "First Last" / "山田"
+    launcher = home / "Applications" / "QGIS-LTR.app" / "Contents" / "MacOS" / "bin" / "python3"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("")
+    monkeypatch.setenv("HOME", str(home))
+    assert HeadlessExecutor._resolve_launcher() == str(launcher)
+
+
 # ── bundle environment ─────────────────────────────────────────────────────
 
 

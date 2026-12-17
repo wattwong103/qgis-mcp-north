@@ -3,6 +3,34 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v1.28.1 — 2026-12-17 — Mac and Windows launcher and install
+
+### Fixed
+
+- Headless on Windows chooses the highest QGIS version under `%ProgramFiles%`
+  (`3.40.14` before `3.40.9`). Text sort had been keeping the older patch. The
+  glob uses the `ProgramFiles` variable, so an install whose Program Files is
+  not on `C:` is found. `M:\QGIS LTR` is still first when that file exists.
+- Headless on macOS also looks in `~/Applications`. QGIS-LTR there is used
+  before a current-release `QGIS.app` in `/Applications`. A newer bundle in
+  either folder wins over an older one in the other (`4.10` before `4.2`).
+  A QGIS 4 `QGIS-LTR.app` (`Contents/MacOS/python`) is still chosen before
+  other QGIS 4 bundles. A date-only name such as `QGIS-nightly-20261217` is
+  not a version and does not beat `QGIS-final-4_4_0`.
+- `install.py` on Windows treats a directory junction as the plugin link. A
+  second install no longer runs `rmtree` on it (that raises, or deletes the
+  plugin tree). A junction target read back as `\\?\C:\...` or `\??\C:\...`
+  still counts as this checkout, so the second run leaves the link in place.
+  If a symlink is denied, the junction is created with the mount-point reparse
+  API. `cmd /c mklink` is not used: a path containing `&` or `%` was a command
+  line. A failed junction stops the installer instead of printing `Linked`.
+  The QGIS profile argument has to be a single folder name.
+- A desktop client's stored `uv` path is not taken from the current directory.
+- MCP configs written for one machine store the absolute `uv` / `uvx`, so a
+  desktop client can spawn the server when it does not inherit the shell PATH.
+  Configs that sync with the repo still say `uv`. The Grok TOML fallback
+  writes a Windows path so a backslash is not read as a TOML escape.
+
 ## v1.28.0 — 2026-12-07 — deadlines, scaled previews, open-project snapshot
 
 From the Mapsuke 1.6.2 review (TASK-29, `docs/mapsuke-evaluation.md`).

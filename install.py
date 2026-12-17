@@ -14,9 +14,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import ntpath
 import os
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +58,19 @@ def _qgis_base(major: str) -> Path:
 
 
 def qgis_plugins_dir(profile: str, major: str = "QGIS3") -> Path:
+    # ``Path / "/tmp"`` and ``Path / ".."`` replace or climb out of the profile
+    # tree. install then rmtree's or junctions whatever that resolves to.
+    if (
+        not profile
+        or profile in {".", ".."}
+        or "/" in profile
+        or "\\" in profile
+        or profile != Path(profile).name
+    ):
+        raise SystemExit(
+            "QGIS profile must be a single folder name "
+            f"(not {profile!r}). Next: python install.py --profile default"
+        )
     return _qgis_base(major) / "profiles" / profile / "python" / "plugins"
 
 
@@ -120,6 +136,71 @@ def _venv_python() -> Path:
     return REPO_DIR / ".venv" / "bin" / "python"
 
 
+def _which_installed(name: str) -> str | None:
+    """Absolute ``name`` from PATH, skipping the current directory.
+
+    Windows searches the current directory before PATH, and a relative PATH
+    entry is the current directory too. A ``uv`` sitting next to this script
+    would otherwise be written into a desktop client's config and run on
+    every later launch.
+    """
+    cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    entries = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        if os.path.normcase(os.path.abspath(entry)) == cwd:
+            continue
+        entries.append(entry)
+    if not entries:
+        return None
+    # Stops shutil.which on Windows from putting the cwd back at the front.
+    # PATH is narrowed too, so a one-argument which() mock still runs and a
+    # real lookup cannot see the directory we just dropped.
+    key = "NoDefaultCurrentDirectoryInExePath"
+    previous_key = os.environ.get(key)
+    previous_path = os.environ.get("PATH")
+    os.environ[key] = "1"
+    os.environ["PATH"] = os.pathsep.join(entries)
+    try:
+        found = shutil.which(name)
+    finally:
+        if previous_key is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous_key
+        if previous_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous_path
+    # A Windows path is not os.path.isabs on Linux, and the install tests
+    # spoof one. ntpath.isabs accepts ``C:\...`` and ``\\server\share``.
+    if not found or not (os.path.isabs(found) or ntpath.isabs(found)):
+        return None
+    directory = os.path.dirname(found) if os.path.isabs(found) else ntpath.dirname(found)
+    if os.path.isabs(directory) and os.path.normcase(os.path.abspath(directory)) == cwd:
+        return None
+    return found
+
+
+def _tool_command(name: str, portable: bool) -> str | None:
+    """``uv`` / ``uvx`` for a client config.
+
+    A desktop client does not inherit the shell PATH, so a user-level config
+    stores the absolute path found while install.py was running. A config that
+    syncs to another machine (``.vscode/mcp.json``, the tracked ``.mcp.json``)
+    keeps the bare name: an absolute path from this computer would not exist there.
+    A hit that is only the current directory, or a relative PATH entry, stays
+    the bare name as well.
+    """
+    found = _which_installed(name)
+    if found:
+        return name if portable else found
+    if shutil.which(name):
+        return name
+    return None
+
+
 # Weekly deck, GUFM routing, DuckDB renders, the DRM prep script, and
 # speed-binned trajectories. Names match pyproject optional-dependencies.
 PIPELINE_EXTRAS = ("pptx", "network", "duckdb", "drm", "trajectory")
@@ -160,8 +241,9 @@ def setup_venv() -> None:
     print("  Dependencies installed.")
 
 
-def _local_entry() -> dict:
-    if shutil.which("uv"):
+def _local_entry(portable: bool = False) -> dict:
+    uv = _tool_command("uv", portable)
+    if uv:
         return {
             # --directory, not a bare `uv run` plus "cwd": clients differ on whether
             # they honor cwd, and without it uv resolves the project from wherever
@@ -172,7 +254,7 @@ def _local_entry() -> dict:
             # but a wiped .venv then yields "ModuleNotFoundError: No module named
             # 'mcp'" at import, which the client reports only as a closed
             # connection. Syncing costs nothing when it's already in sync.
-            "command": "uv",
+            "command": uv,
             "args": ["run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"],
             "cwd": str(REPO_DIR),
         }
@@ -183,23 +265,24 @@ def _local_entry() -> dict:
     }
 
 
-def _remote_entry() -> dict:
+def _remote_entry(portable: bool = False) -> dict:
     return {
-        "command": "uvx",
+        "command": _tool_command("uvx", portable) or "uvx",
         "args": ["--from", GITHUB_URL, "qgis-mcp-workflows-server"],
     }
 
 
-def _zed_local_entry() -> dict:
+def _zed_local_entry(portable: bool = False) -> dict:
     # QGIS_MCP_WORKFLOWS_TRANSPORT is the real variable. "stdio" is not a
     # transport (the MCP channel is already stdio). --directory so uv finds
     # this repo no matter which folder Zed was opened from. No --no-sync: a
     # wiped .venv otherwise dies as a closed connection.
     transport_env = {"QGIS_MCP_WORKFLOWS_TRANSPORT": "auto"}
-    if shutil.which("uv"):
+    uv = _tool_command("uv", portable)
+    if uv:
         return {
             "command": {
-                "path": "uv",
+                "path": uv,
                 "args": ["run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"],
                 "env": transport_env,
             },
@@ -215,10 +298,10 @@ def _zed_local_entry() -> dict:
     }
 
 
-def _zed_remote_entry() -> dict:
+def _zed_remote_entry(portable: bool = False) -> dict:
     return {
         "command": {
-            "path": "uvx",
+            "path": _tool_command("uvx", portable) or "uvx",
             "args": ["--from", GITHUB_URL, "qgis-mcp-workflows-server"],
             "env": {"QGIS_MCP_WORKFLOWS_TRANSPORT": "auto"},
         },
@@ -241,22 +324,25 @@ def _with_dropbox_root(entry: dict) -> dict:
 
 
 def _server_entry(client: str, remote: bool, pass_env: bool = True) -> dict:
+    # pass_env is false for a config that is copied to other machines.
+    portable = not pass_env
     if client == "zed":
-        entry = _zed_remote_entry() if remote else _zed_local_entry()
+        entry = _zed_remote_entry(portable) if remote else _zed_local_entry(portable)
     else:
-        entry = _remote_entry() if remote else _local_entry()
+        entry = _remote_entry(portable) if remote else _local_entry(portable)
     return _with_dropbox_root(entry) if pass_env else entry
 
 
 SERVER_NAME = "qgis-workflows"
 
 
-def _launch_argv(remote: bool) -> list[str]:
+def _launch_argv(remote: bool, portable: bool = False) -> list[str]:
     """Command + args used by CLI `mcp add` clients. Same as JSON `_local_entry`."""
     if remote:
-        return ["uvx", "--from", GITHUB_URL, "qgis-mcp-workflows-server"]
-    if shutil.which("uv"):
-        return ["uv", "run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"]
+        return [_tool_command("uvx", portable) or "uvx", "--from", GITHUB_URL, "qgis-mcp-workflows-server"]
+    uv = _tool_command("uv", portable)
+    if uv:
+        return [uv, "run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"]
     return [str(_venv_python()), str(REPO_DIR / "src" / "qgis_mcp_workflows" / "server.py")]
 
 
@@ -367,29 +453,279 @@ def install_plugin(profile: str) -> Path:
     return targets[0]
 
 
+# Directory junctions are not symlinks until Python 3.13. shutil.rmtree on one
+# either raises or follows it into the plugin tree.
+_REPARSE_POINT = 0x400
+_MOUNT_POINT = 0xA0000003
+
+
+def _is_windows_junction(path: Path) -> bool:
+    """True for a Windows directory junction. False on every other platform."""
+    if sys.platform != "win32":
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    tag = getattr(st, "st_reparse_tag", None)
+    return bool(attrs & _REPARSE_POINT) and tag == _MOUNT_POINT
+
+
+def _is_dir_link(path: Path) -> bool:
+    return path.is_symlink() or _is_windows_junction(path)
+
+
+def _strip_extended_prefix(path: str) -> str:
+    """Drop ``\\\\?\\`` / ``\\??\\`` so a junction target compares equal.
+
+    ``os.readlink`` on Windows returns the substitute path, which keeps that
+    prefix. ``Path.resolve`` then keeps it too, because it only strips a
+    prefix it added itself, so ``\\\\?\\C:\\plugin`` never equals ``C:\\plugin``.
+    """
+    prefixes = (
+        ("\\\\?\\UNC\\", "\\\\"),
+        ("\\\\?\\", ""),
+        ("\\??\\UNC\\", "\\\\"),
+        ("\\??\\", ""),
+        ("//?/UNC/", "\\\\"),
+        ("//?/", ""),
+    )
+    for prefix, replacement in prefixes:
+        if path.startswith(prefix):
+            return replacement + path[len(prefix):]
+    return path
+
+
+def _looks_windows(path: str) -> bool:
+    text = _strip_extended_prefix(path)
+    return text.startswith("\\\\") or (len(text) >= 2 and text[1] == ":")
+
+
+def _is_absolute_any(path: str) -> bool:
+    text = _strip_extended_prefix(path)
+    if text.startswith(("/", "\\")):
+        return True
+    return len(text) >= 3 and text[1] == ":" and text[2] in "\\/"
+
+
+def _paths_equal(left: str, right: str) -> bool:
+    left = _strip_extended_prefix(left)
+    right = _strip_extended_prefix(right)
+    if _looks_windows(left) or _looks_windows(right):
+        return ntpath.normcase(ntpath.normpath(left)) == ntpath.normcase(ntpath.normpath(right))
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def _link_target_text(path: Path) -> str:
+    raw = os.readlink(path)
+    text = _strip_extended_prefix(raw)
+    if _is_absolute_any(text):
+        return text
+    parent = _strip_extended_prefix(str(path.parent))
+    if _looks_windows(parent) or _looks_windows(text):
+        return ntpath.normpath(ntpath.join(parent, text))
+    return os.path.normpath(os.path.join(str(path.parent), text))
+
+
+def _points_at(path: Path, source: str) -> bool:
+    """True when ``path`` resolves to ``source``, including a ``\\\\?\\`` target."""
+    try:
+        if os.path.samefile(path, source):
+            return True
+    except OSError:
+        pass
+    try:
+        return _paths_equal(_link_target_text(path), source)
+    except OSError:
+        return False
+
+
+def _same_install(path: Path) -> bool:
+    """True when ``path`` is a link whose target is this checkout's plugin."""
+    return _points_at(path, str(PLUGIN_SRC))
+
+
+def _remove_path(path: Path) -> None:
+    """Remove a plugin install. A link or junction is removed; its target is not."""
+    if _is_dir_link(path):
+        _discard_link(path)
+        return
+    if path.is_file() or path.is_symlink():
+        path.unlink()
+        return
+    if path.is_dir():
+        shutil.rmtree(path)
+
+
+def _discard_link(path: Path) -> None:
+    """Remove a symlink or junction. ``rmdir`` does not follow it on Windows."""
+    if sys.platform == "win32":
+        try:
+            os.rmdir(path)
+            return
+        except OSError:
+            path.unlink()
+            return
+    path.unlink()
+
+
+def _windows_abspath(path: str) -> str:
+    # A drive path stays a drive path even when a test spoofs Windows on Linux.
+    # ``ntpath.abspath`` would join the POSIX cwd and turn ``C:\\src`` into
+    # ``/repo/C:\\src``. A POSIX temp path is left to ``os.path``.
+    if len(path) >= 2 and path[1] == ":":
+        return ntpath.normpath(path)
+    if os.name == "nt":
+        return ntpath.normpath(ntpath.abspath(path))
+    return os.path.abspath(path)
+
+
+def _junction_reparse_data(absolute_dos_path: str) -> bytes:
+    """``FSCTL_SET_REPARSE_POINT`` bytes for a mount-point junction.
+
+    The target is UTF-16 inside the reparse buffer. ``cmd`` never sees it, so
+    ``&``, ``|``, and ``%`` stay part of the path.
+    """
+    if "\x00" in absolute_dos_path:
+        raise ValueError("junction path contains NUL")
+    path = ntpath.normpath(absolute_dos_path)
+    if len(path) == 3 and path[1:3] == ":\\":
+        path = path[:2]
+    if not ntpath.isabs(path):
+        raise ValueError(f"junction target must be absolute, got {absolute_dos_path!r}")
+    substitute = (
+        "\\??\\UNC\\" + path.lstrip("\\") if path.startswith("\\\\") else "\\??\\" + path
+    )
+    subst = substitute.encode("utf-16le")
+    printable = path.encode("utf-16le")
+    buf = subst + b"\x00\x00" + printable + b"\x00\x00"
+    header = struct.pack(
+        "<IHHHHHH",
+        0xA0000003,
+        8 + len(buf),
+        0,
+        0,
+        len(subst),
+        len(subst) + 2,
+        len(printable),
+    )
+    return header + buf
+
+
+def _set_junction_reparse(link: str, source: str) -> None:
+    """Attach a mount-point reparse to the empty directory ``link``."""
+    if sys.platform != "win32":
+        raise OSError("directory junctions are a Windows-only fallback")
+    import ctypes
+    from ctypes import wintypes
+
+    data = _junction_reparse_data(source)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    generic_write = 0x40000000
+    share = 0x1 | 0x2 | 0x4  # read, write, delete
+    open_existing = 3
+    flags = 0x02000000 | 0x00200000  # backup semantics, open reparse point
+    handle = kernel32.CreateFileW(link, generic_write, share, None, open_existing, flags, None)
+    invalid = ctypes.c_void_p(-1).value
+    if not handle or handle == invalid:
+        err = ctypes.get_last_error()
+        raise OSError(err, ctypes.FormatError(err) or "CreateFileW failed")
+    try:
+        buf = ctypes.create_string_buffer(data)
+        returned = wintypes.DWORD(0)
+        ok = kernel32.DeviceIoControl(
+            handle,
+            0x000900A4,  # FSCTL_SET_REPARSE_POINT
+            ctypes.cast(buf, ctypes.c_void_p),
+            len(data),
+            None,
+            0,
+            ctypes.byref(returned),
+            None,
+        )
+        if not ok:
+            err = ctypes.get_last_error()
+            raise OSError(err, ctypes.FormatError(err) or "DeviceIoControl failed")
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_junction(target: Path, source: Path) -> None:
+    """Create a directory junction. ``cmd /c mklink`` is not used.
+
+    ``mklink`` is a ``cmd`` builtin. ``list2cmdline`` does not quote ``&`` or
+    ``%``, and ``cmd`` expands ``%VAR%`` even inside quotes, so a checkout path
+    could run another command or point the junction somewhere else.
+    """
+    link = _windows_abspath(str(target))
+    src = _windows_abspath(str(source))
+    link_path = Path(link)
+    try:
+        os.mkdir(link)
+    except OSError as exc:
+        raise SystemExit(
+            f"Could not create a directory junction {link} -> {src}: {exc}. "
+            "Next: remove the existing plugin folder and run python install.py again"
+        ) from exc
+    try:
+        _set_junction_reparse(link, src)
+        if not _is_dir_link(link_path) or not _points_at(link_path, src):
+            raise OSError("junction does not point at the plugin checkout")
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            _discard_link(link_path)
+        raise SystemExit(
+            f"Could not create a directory junction {link} -> {src}: {exc}. "
+            "Next: enable Windows Developer Mode and run python install.py again"
+        ) from exc
+
+
+def _make_dir_link(target: Path, source: Path) -> None:
+    try:
+        target.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        if sys.platform != "win32":
+            raise SystemExit(f"Could not link {target} -> {source}: {exc}") from exc
+        _windows_junction(target, source)
+
+
 def _link_plugin(target: Path) -> Path:
     plugins_dir = target.parent
 
-    if target.is_symlink() or target.exists():
-        if target.is_symlink() and target.resolve() == PLUGIN_SRC.resolve():
+    if _is_dir_link(target) or target.exists():
+        if _is_dir_link(target) and _same_install(target):
             print(f"  Plugin already linked: {target}")
             return target
         print(f"  Removing existing: {target}")
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        else:
-            shutil.rmtree(target)
+        _remove_path(target)
 
     plugins_dir.mkdir(parents=True, exist_ok=True)
-
-    if sys.platform == "win32":
-        # Symlinks may require admin on Windows; fall back to dir junction
-        try:
-            target.symlink_to(PLUGIN_SRC, target_is_directory=True)
-        except OSError:
-            os.system(f'mklink /J "{target}" "{PLUGIN_SRC}"')
-    else:
-        target.symlink_to(PLUGIN_SRC)
+    _make_dir_link(target, PLUGIN_SRC)
 
     print(f"  Linked: {target} -> {PLUGIN_SRC}")
     return target
@@ -397,11 +733,8 @@ def _link_plugin(target: Path) -> Path:
 
 def uninstall_plugin(profile: str) -> None:
     for target in _plugin_targets(profile):
-        if target.is_symlink() or target.exists():
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            else:
-                shutil.rmtree(target)
+        if _is_dir_link(target) or target.exists():
+            _remove_path(target)
             print(f"  Removed: {target}")
         else:
             print(f"  Not installed: {target}")
