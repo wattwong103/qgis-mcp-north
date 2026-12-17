@@ -68,11 +68,13 @@ Layout exports (`QgsLayoutExporter` in `export_layout`, `compose_layout`, `compo
 
 | Platform | Probed, in order |
 |---|---|
-| Windows | `M:\QGIS LTR\bin\python-qgis-ltr.bat`, `C:\OSGeo4W[64]\bin\python-qgis[-ltr].bat`, then glob `C:\Program Files\QGIS *\bin\python-qgis*.bat` |
-| macOS | `/Applications/QGIS-LTR.app`, then `QGIS.app`, then glob `QGIS*.app` — each resolving to `Contents/MacOS/bin/python3` (QGIS 3); then glob `QGIS*.app/Contents/MacOS/python` (QGIS 4) |
+| Windows | `M:\QGIS LTR\bin\python-qgis-ltr.bat`, `C:\OSGeo4W[64]\bin\python-qgis[-ltr].bat`, then glob `%ProgramFiles%\QGIS *\bin\python-qgis*.bat` (`ProgramFiles`, usually `C:\Program Files`) |
+| macOS | `QGIS-LTR.app`, then `QGIS.app`, then glob `QGIS*.app` — each under `/Applications` and then `~/Applications`, resolving to `Contents/MacOS/bin/python3` (QGIS 3); then the same roots for `Contents/MacOS/python` (QGIS 4) |
 | Linux | `sys.executable` (apt/conda PyQGIS is usually importable there) |
 
-LTR is probed first on both Windows and macOS: it is the version this fork targets, so a machine with both installed must not silently fall through to the current release. Homebrew's `python3` is never used on macOS — it has no PyQGIS.
+LTR is probed first on both Windows and macOS, in both macOS application folders: it is the version this fork targets, so a machine with both installed must not silently fall through to the current release. A QGIS-LTR in `~/Applications` is used before `QGIS.app` in `/Applications`. Homebrew's `python3` is never used on macOS — it has no PyQGIS.
+
+When a glob matches more than one install, the highest version in the QGIS folder or `.app` name wins (`3.40.14` before `3.40.9`, `4.10` before `4.2`). Text order does not: `3.40.9` sorts after `3.40.14`, and `4_2_2` sorts after `4_10_0`.
 
 QGIS 4 bundles (vcpkg builds, e.g. `QGIS-final-4_2_2.app`) have no `bin/python3`. `Contents/MacOS/python` is a symlink to a wrapper script that sets `PYTHONHOME=<bundle>/Contents/Frameworks` and execs `Contents/MacOS/python3.12`. The raw `python3.12` is never used: its `sys.prefix` points at the CI build tree, so it fails with "Could not find platform independent libraries". Nor is the wrapper `realpath`ed, because it locates the bundle from its own `$0`.
 

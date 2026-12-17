@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -269,12 +272,16 @@ def test_unconfigure_cli_uses_qgis_workflows_name(install_mod, monkeypatch):
     assert recorded[0][-1] == "qgis-workflows"
 
 
-def test_configure_client_remote_uses_uvx(install_mod):
+def test_configure_client_remote_uses_uvx(install_mod, monkeypatch):
+    """A desktop client does not inherit the shell PATH, so the stored command
+    is the uvx that ``which`` found when install.py ran."""
+    uvx = r"C:\Users\me\AppData\Local\uv\uvx.exe"
+    monkeypatch.setattr(install_mod.shutil, "which", lambda name: uvx if name == "uvx" else None)
     install_mod.configure_client("claude-desktop", remote=True)
     cfg_path = install_mod._client_registry()["claude-desktop"]["path"]
     data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     entry = data["mcpServers"]["qgis-workflows"]
-    assert entry["command"] == "uvx"
+    assert entry["command"] == uvx
 
 
 # ── CLI parsing ─────────────────────────────────────────────────────────────
@@ -393,3 +400,159 @@ def test_project_local_config_never_gets_dropbox_root(install_mod, monkeypatch, 
     install_mod.configure_client("vscode", remote=False)
     entry = json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["qgis-workflows"]
     assert "env" not in entry
+    assert entry["command"] == "uv"
+
+
+# ── Windows junctions, GUI uv path, config.toml quoting ────────────────────
+
+
+def _refuse_rmtree(monkeypatch, install_mod):
+    def rmtree(path):
+        raise AssertionError(f"rmtree must not follow a plugin link: {path}")
+
+    monkeypatch.setattr(install_mod.shutil, "rmtree", rmtree)
+
+
+def _as_windows_junction(monkeypatch, install_mod, target: Path):
+    """A real symlink that ``Path.is_symlink`` denies, with junction lstat bits.
+
+    Python before 3.13 reports a directory junction as a plain directory.
+    ``shutil.rmtree`` then either raises or deletes the plugin tree.
+    """
+    real_is_symlink = Path.is_symlink
+    real_lstat = os.lstat
+
+    def is_symlink(self):
+        if self == target:
+            return False
+        return real_is_symlink(self)
+
+    class _JunctionStat:
+        st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+        st_reparse_tag = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+        st_mode = 0o040755
+
+    def lstat(path, *args, **kwargs):
+        if Path(path) == target:
+            return _JunctionStat()
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    monkeypatch.setattr(install_mod.os, "lstat", lstat)
+
+
+def test_second_install_keeps_a_windows_junction(install_mod, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "win32")
+    target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(install_mod.PLUGIN_SRC, target_is_directory=True)
+    _as_windows_junction(monkeypatch, install_mod, target)
+    _refuse_rmtree(monkeypatch, install_mod)
+
+    install_mod.install_plugin("default")
+
+    assert "already linked" in capsys.readouterr().out
+    assert (install_mod.PLUGIN_SRC / "metadata.txt").is_file()
+    assert target.exists()
+
+
+def test_uninstall_removes_a_windows_junction_not_the_tree(install_mod, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(install_mod.PLUGIN_SRC, target_is_directory=True)
+    _as_windows_junction(monkeypatch, install_mod, target)
+    _refuse_rmtree(monkeypatch, install_mod)
+
+    def rmdir(path):
+        Path(path).unlink()
+
+    monkeypatch.setattr(install_mod.os, "rmdir", rmdir)
+    install_mod.uninstall_plugin("default")
+    assert not target.exists()
+    assert (install_mod.PLUGIN_SRC / "metadata.txt").is_file()
+
+
+def test_windows_symlink_denial_uses_mklink_junction(install_mod, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        Path,
+        "symlink_to",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(1314, "privilege")),
+    )
+    monkeypatch.setattr(install_mod.os, "system", lambda _cmd: 1)
+    seen: list = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        quoted = re.findall(r'"([^"]*)"', cmd[-1])
+        os.symlink(quoted[1], quoted[0], target_is_directory=True)
+
+        class R:
+            returncode = 0
+            stdout = "Junction created"
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    target = install_mod.install_plugin("default")
+    assert seen and "mklink" in seen[0][-1] and "/J" in seen[0][-1]
+    assert target.is_symlink()
+    assert target.resolve() == install_mod.PLUGIN_SRC.resolve()
+
+
+def test_windows_junction_failure_is_not_reported_as_linked(install_mod, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        Path,
+        "symlink_to",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(1314, "privilege")),
+    )
+    monkeypatch.setattr(install_mod.os, "system", lambda _cmd: 1)
+
+    def fake_run(cmd, **kwargs):
+        class R:
+            returncode = 1
+            stdout = ""
+            stderr = "The system cannot find the path specified."
+
+        return R()
+
+    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit, match="junction"):
+        install_mod.install_plugin("default")
+    assert "Linked:" not in capsys.readouterr().out
+
+
+def test_gui_client_config_uses_absolute_uv(install_mod, monkeypatch):
+    uv = "/opt/homebrew/bin/uv"
+    monkeypatch.setattr(install_mod.shutil, "which", lambda name: uv if name == "uv" else None)
+    entry = install_mod._server_entry("claude-desktop", remote=False)
+    assert entry["command"] == uv
+    zed = install_mod._server_entry("zed", remote=False)
+    assert zed["command"]["path"] == uv
+
+
+def test_synced_client_config_keeps_the_uv_command_name(install_mod, monkeypatch):
+    monkeypatch.setattr(
+        install_mod.shutil, "which", lambda name: "/opt/homebrew/bin/uv" if name == "uv" else None
+    )
+    entry = install_mod._server_entry("cursor", remote=False, pass_env=False)
+    assert entry["command"] == "uv"
+
+
+def test_grok_toml_round_trips_a_windows_path(install_mod, monkeypatch):
+    """``C:\\Users`` in a double-quoted TOML string is a ``\\U`` escape.
+
+    The grok fallback must write a value tomllib reads back as the same path.
+    """
+    uv = "C:\\Users\\me\\AppData\\Local\\uv\\uv.exe"
+    repo = "C:\\Users\\me\\qgis-mcp-north"
+    monkeypatch.setattr(install_mod.shutil, "which", lambda name: uv if name == "uv" else None)
+    monkeypatch.setattr(install_mod, "REPO_DIR", Path(repo))
+    install_mod.configure_client("grok", remote=False)
+    text = (install_mod._home() / ".grok" / "config.toml").read_text(encoding="utf-8")
+    table = tomllib.loads(text)["mcp_servers"]["qgis-workflows"]
+    assert table["command"] == uv
+    assert repo in table["args"]

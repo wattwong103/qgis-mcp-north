@@ -181,7 +181,8 @@ $env:QGIS_MCP_WORKFLOWS_QGIS_LAUNCHER='M:\QGIS LTR\bin\python-qgis-ltr.bat'
 uv run --no-sync qgis-mcp-workflows-server
 ```
 
-macOS — the launcher is auto-detected from `/Applications/QGIS*.app`, so no path
+macOS — the launcher is auto-detected from `/Applications` or `~/Applications`
+(`QGIS-LTR.app`, then `QGIS.app`, then any `QGIS*.app`), so no path
 is needed:
 
 ```bash
@@ -210,7 +211,8 @@ is not used.
   against QGIS-LTR 3.40.5 on Apple Silicon (choropleth render, correct graduated
   ramp, `EPSG:4326`/`EPSG:6677` resolving). Plugin transport uses the same profile
   paths `install.py` already handled. The headless launcher is auto-detected from
-  `/Applications/QGIS-LTR.app` (then `QGIS.app`, then any `QGIS*.app`), and the
+  `/Applications` or `~/Applications` (`QGIS-LTR.app`, then `QGIS.app`, then any
+  `QGIS*.app`), and the
   subprocess inherits `PROJ_LIB`, `GDAL_DATA` and `QGIS_PREFIX_PATH` derived from
   that bundle. Homebrew's `python3` is deliberately *not* used — it has no PyQGIS.
   QGIS 4 bundles (e.g. `QGIS-final-4_2_2.app`) are found too, via their

@@ -106,6 +106,29 @@ def test_env_override_still_wins(monkeypatch, on_macos):
     assert HeadlessExecutor._resolve_launcher() == __file__
 
 
+def test_finds_qgis_ltr_in_the_user_applications_folder(monkeypatch, on_macos):
+    """A non-admin drag-install lands in ~/Applications, which Launch Services
+    sees and /Applications probes do not."""
+    home_ltr = os.path.expanduser("~/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3")
+    _fake_fs(monkeypatch, home_ltr)
+    assert HeadlessExecutor._resolve_launcher() == home_ltr
+
+
+def test_user_applications_ltr_beats_system_current_release(monkeypatch, on_macos):
+    """LTR is probed before the current release, in both application folders."""
+    home_ltr = os.path.expanduser("~/Applications/QGIS-LTR.app/Contents/MacOS/bin/python3")
+    _fake_fs(monkeypatch, CURRENT, home_ltr)
+    assert HeadlessExecutor._resolve_launcher() == home_ltr
+
+
+def test_qgis4_higher_minor_beats_lexicographic_order(monkeypatch, on_macos):
+    """``4_2_2`` sorts after ``4_10_0`` as text. The newer bundle must win."""
+    older = "/Applications/QGIS-final-4_2_2.app/Contents/MacOS/python"
+    newer = "/Applications/QGIS-final-4_10_0.app/Contents/MacOS/python"
+    _fake_fs(monkeypatch, older, newer)
+    assert HeadlessExecutor._resolve_launcher() == newer
+
+
 # ── bundle environment ─────────────────────────────────────────────────────
 
 

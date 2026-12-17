@@ -135,7 +135,6 @@ def update(tool: str, args: dict, entry: dict | None, result: Any) -> None:
         elif k == "eval" and entry is not None:
             if getattr(result, "exception", None) is None:
                 _evals.append(entry)
-        elif k == "export":
-            if _project is None or project_path(tool, args) != _project["path"]:
-                _layers.clear()
-                _project = None
+        elif k == "export" and (_project is None or project_path(tool, args) != _project["path"]):
+            _layers.clear()
+            _project = None

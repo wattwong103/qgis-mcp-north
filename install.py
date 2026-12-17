@@ -120,6 +120,20 @@ def _venv_python() -> Path:
     return REPO_DIR / ".venv" / "bin" / "python"
 
 
+def _tool_command(name: str, portable: bool) -> str | None:
+    """``uv`` / ``uvx`` for a client config.
+
+    A desktop client does not inherit the shell PATH, so a user-level config
+    stores the absolute path found while install.py was running. A config that
+    syncs to another machine (``.vscode/mcp.json``, the tracked ``.mcp.json``)
+    keeps the bare name: an absolute path from this computer would not exist there.
+    """
+    found = shutil.which(name)
+    if not found:
+        return None
+    return name if portable else found
+
+
 # Weekly deck, GUFM routing, DuckDB renders, the DRM prep script, and
 # speed-binned trajectories. Names match pyproject optional-dependencies.
 PIPELINE_EXTRAS = ("pptx", "network", "duckdb", "drm", "trajectory")
@@ -160,8 +174,9 @@ def setup_venv() -> None:
     print("  Dependencies installed.")
 
 
-def _local_entry() -> dict:
-    if shutil.which("uv"):
+def _local_entry(portable: bool = False) -> dict:
+    uv = _tool_command("uv", portable)
+    if uv:
         return {
             # --directory, not a bare `uv run` plus "cwd": clients differ on whether
             # they honor cwd, and without it uv resolves the project from wherever
@@ -172,7 +187,7 @@ def _local_entry() -> dict:
             # but a wiped .venv then yields "ModuleNotFoundError: No module named
             # 'mcp'" at import, which the client reports only as a closed
             # connection. Syncing costs nothing when it's already in sync.
-            "command": "uv",
+            "command": uv,
             "args": ["run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"],
             "cwd": str(REPO_DIR),
         }
@@ -183,23 +198,24 @@ def _local_entry() -> dict:
     }
 
 
-def _remote_entry() -> dict:
+def _remote_entry(portable: bool = False) -> dict:
     return {
-        "command": "uvx",
+        "command": _tool_command("uvx", portable) or "uvx",
         "args": ["--from", GITHUB_URL, "qgis-mcp-workflows-server"],
     }
 
 
-def _zed_local_entry() -> dict:
+def _zed_local_entry(portable: bool = False) -> dict:
     # QGIS_MCP_WORKFLOWS_TRANSPORT is the real variable. "stdio" is not a
     # transport (the MCP channel is already stdio). --directory so uv finds
     # this repo no matter which folder Zed was opened from. No --no-sync: a
     # wiped .venv otherwise dies as a closed connection.
     transport_env = {"QGIS_MCP_WORKFLOWS_TRANSPORT": "auto"}
-    if shutil.which("uv"):
+    uv = _tool_command("uv", portable)
+    if uv:
         return {
             "command": {
-                "path": "uv",
+                "path": uv,
                 "args": ["run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"],
                 "env": transport_env,
             },
@@ -215,10 +231,10 @@ def _zed_local_entry() -> dict:
     }
 
 
-def _zed_remote_entry() -> dict:
+def _zed_remote_entry(portable: bool = False) -> dict:
     return {
         "command": {
-            "path": "uvx",
+            "path": _tool_command("uvx", portable) or "uvx",
             "args": ["--from", GITHUB_URL, "qgis-mcp-workflows-server"],
             "env": {"QGIS_MCP_WORKFLOWS_TRANSPORT": "auto"},
         },
@@ -241,22 +257,25 @@ def _with_dropbox_root(entry: dict) -> dict:
 
 
 def _server_entry(client: str, remote: bool, pass_env: bool = True) -> dict:
+    # pass_env is false for a config that is copied to other machines.
+    portable = not pass_env
     if client == "zed":
-        entry = _zed_remote_entry() if remote else _zed_local_entry()
+        entry = _zed_remote_entry(portable) if remote else _zed_local_entry(portable)
     else:
-        entry = _remote_entry() if remote else _local_entry()
+        entry = _remote_entry(portable) if remote else _local_entry(portable)
     return _with_dropbox_root(entry) if pass_env else entry
 
 
 SERVER_NAME = "qgis-workflows"
 
 
-def _launch_argv(remote: bool) -> list[str]:
+def _launch_argv(remote: bool, portable: bool = False) -> list[str]:
     """Command + args used by CLI `mcp add` clients. Same as JSON `_local_entry`."""
     if remote:
-        return ["uvx", "--from", GITHUB_URL, "qgis-mcp-workflows-server"]
-    if shutil.which("uv"):
-        return ["uv", "run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"]
+        return [_tool_command("uvx", portable) or "uvx", "--from", GITHUB_URL, "qgis-mcp-workflows-server"]
+    uv = _tool_command("uv", portable)
+    if uv:
+        return [uv, "run", "--directory", str(REPO_DIR), "qgis-mcp-workflows-server"]
     return [str(_venv_python()), str(REPO_DIR / "src" / "qgis_mcp_workflows" / "server.py")]
 
 
@@ -367,29 +386,97 @@ def install_plugin(profile: str) -> Path:
     return targets[0]
 
 
+# Directory junctions are not symlinks until Python 3.13. shutil.rmtree on one
+# either raises or follows it into the plugin tree.
+_REPARSE_POINT = 0x400
+_MOUNT_POINT = 0xA0000003
+
+
+def _is_windows_junction(path: Path) -> bool:
+    """True for a Windows directory junction. False on every other platform."""
+    if sys.platform != "win32":
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    tag = getattr(st, "st_reparse_tag", None)
+    return bool(attrs & _REPARSE_POINT) and tag == _MOUNT_POINT
+
+
+def _is_dir_link(path: Path) -> bool:
+    return path.is_symlink() or _is_windows_junction(path)
+
+
+def _same_install(path: Path) -> bool:
+    """True when ``path`` is a link whose target is this checkout's plugin."""
+    try:
+        linked = os.readlink(path)
+    except OSError:
+        return False
+    target = Path(linked)
+    if not target.is_absolute():
+        target = path.parent / target
+    try:
+        return target.resolve() == PLUGIN_SRC.resolve()
+    except OSError:
+        return False
+
+
+def _remove_path(path: Path) -> None:
+    """Remove a plugin install. A link or junction is removed; its target is not."""
+    if _is_dir_link(path):
+        # os.rmdir removes a directory symlink or junction and does not follow it.
+        # unlink does that on POSIX; rmdir on a POSIX symlink fails.
+        if sys.platform == "win32":
+            os.rmdir(path)
+        else:
+            path.unlink()
+        return
+    if path.is_file() or path.is_symlink():
+        path.unlink()
+        return
+    if path.is_dir():
+        shutil.rmtree(path)
+
+
+def _windows_junction(target: Path, source: Path) -> None:
+    """``mklink /J``. A non-zero exit used to be ignored, and install still said Linked."""
+    command = f'mklink /J "{target}" "{source}"'
+    result = subprocess.run(
+        ["cmd", "/d", "/c", command],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not _is_dir_link(target):
+        detail = (result.stderr or result.stdout or "mklink failed").strip()
+        raise SystemExit(
+            f"Could not create a directory junction {target} -> {source}: {detail}"
+        )
+
+
+def _make_dir_link(target: Path, source: Path) -> None:
+    try:
+        target.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        if sys.platform != "win32":
+            raise SystemExit(f"Could not link {target} -> {source}: {exc}") from exc
+        _windows_junction(target, source)
+
+
 def _link_plugin(target: Path) -> Path:
     plugins_dir = target.parent
 
-    if target.is_symlink() or target.exists():
-        if target.is_symlink() and target.resolve() == PLUGIN_SRC.resolve():
+    if _is_dir_link(target) or target.exists():
+        if _is_dir_link(target) and _same_install(target):
             print(f"  Plugin already linked: {target}")
             return target
         print(f"  Removing existing: {target}")
-        if target.is_symlink() or target.is_file():
-            target.unlink()
-        else:
-            shutil.rmtree(target)
+        _remove_path(target)
 
     plugins_dir.mkdir(parents=True, exist_ok=True)
-
-    if sys.platform == "win32":
-        # Symlinks may require admin on Windows; fall back to dir junction
-        try:
-            target.symlink_to(PLUGIN_SRC, target_is_directory=True)
-        except OSError:
-            os.system(f'mklink /J "{target}" "{PLUGIN_SRC}"')
-    else:
-        target.symlink_to(PLUGIN_SRC)
+    _make_dir_link(target, PLUGIN_SRC)
 
     print(f"  Linked: {target} -> {PLUGIN_SRC}")
     return target
@@ -397,11 +484,8 @@ def _link_plugin(target: Path) -> Path:
 
 def uninstall_plugin(profile: str) -> None:
     for target in _plugin_targets(profile):
-        if target.is_symlink() or target.exists():
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            else:
-                shutil.rmtree(target)
+        if _is_dir_link(target) or target.exists():
+            _remove_path(target)
             print(f"  Removed: {target}")
         else:
             print(f"  Not installed: {target}")
