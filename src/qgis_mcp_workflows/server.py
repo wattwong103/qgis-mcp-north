@@ -128,6 +128,10 @@ pipelines (PFLOW, GUFM). First call qgis_ping / qgis_diagnose. Then:
   assets/zones_tokyo23.gpkg, join_field=zone_id (JIS N03_007).
 - qgis_render_trajectory for GUFM routed CSV (trip_id, seq, lon, lat, mode,
   datetime) or PFLOW CSV; use sample_rate on large files; basemap="light".
+  qgis_trajectory_lines writes one line per trip from that CSV and does not draw the PNG.
+- qgis_length_in_zones writes metres of line inside each polygon.
+  qgis_aggregate_to_zones still counts a line once.
+- qgis_polygon_area writes square metres. qgis_expression still uses layer units.
 - qgis_route_on_network to snap GUFM stops onto DRM/rail (Tokyo TSV cache),
   then qgis_render_trajectory on the routed CSV.
 - qgis_render_od_flows for OD CSV + zones; qgis_assign_section_load then
@@ -1191,7 +1195,8 @@ def qgis_aggregate_to_zones(
     When to use: pickups per ward, trip totals per mesh cell. ``qgis_spatial_join``
     copies the first match; this counts every feature that intersects a polygon.
     A line that crosses several polygons counts once in each. One feature is one
-    count; a line is not measured by length. The predicate is intersects.
+    count; a line is not measured by length. Metres of line inside each polygon
+    are ``qgis_length_in_zones``. The predicate is intersects.
     The open project is unchanged. Full mode only.
 
     Returns: ``AggregateToZonesResult`` with ``n_target``, ``n_join``,
@@ -1334,15 +1339,15 @@ def _plugin_field_not_found(message: str, fallback: str):
     return FieldNotFoundError(field, available)
 
 
-def _plugin_too_old(err, tool: str):
-    """Re-raise when the running plugin has no handler for a 1.29 command."""
+def _plugin_too_old(err, tool: str, version: str = "1.29.0"):
+    """Re-raise when the running plugin has no handler for this command."""
     from qgis_mcp_workflows.errors import ExecutorError
 
     if "Unknown command type" not in err.message:
         return
     raise ExecutorError(
         err.command,
-        f"the QGIS plugin is older than this server ({tool} arrived in 1.29.0). "
+        f"the QGIS plugin is older than this server ({tool} arrived in {version}). "
         "Next: restart QGIS so it loads the plugin from this checkout "
         "(python install.py links it), or restart the MCP server on headless, then retry",
     ) from err
@@ -2144,6 +2149,375 @@ def qgis_erase(
         n_input=int(result.get("n_input") or 0),
         n_overlay=int(result.get("n_overlay") or 0),
         n_output=int(result.get("n_output") or 0),
+    )
+
+
+_ZONE_ASSETS = ("zones_mesh_l3.gpkg", "zones_tokyo23.gpkg")
+
+
+def _refuse_committed_zones(abs_out: str, tool: str) -> None:
+    """The committed ward and mesh files stay as scripts/build_gufm_zones.py wrote them."""
+    from qgis_mcp_workflows.helpers import bundled_asset
+
+    for name in _ZONE_ASSETS:
+        asset = bundled_asset("assets", name)
+        if not asset:
+            continue
+        if os.path.normcase(os.path.realpath(abs_out)) == os.path.normcase(os.path.realpath(asset)):
+            raise InvalidArgumentError(
+                f"output_path is assets/{name}. That file is a committed zone layer "
+                "and this tool writes a new file.",
+                next_step=f"pass a different output_path, then retry {tool}",
+            )
+
+
+def _csv_fieldnames(path: str, tool: str) -> list[str]:
+    import csv
+
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            return [name for name in (reader.fieldnames or []) if isinstance(name, str)]
+    except UnicodeError as err:
+        raise InvalidArgumentError(
+            f"input_path {path!r} is not a UTF-8 CSV.",
+            next_step=f"save the trajectory as UTF-8 CSV, then retry {tool}",
+        ) from err
+
+
+def _column_name(value: str, argument: str, tool: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidArgumentError(
+            f"{argument} must be a column name.",
+            next_step=f"pass {argument}, then retry {tool}",
+        )
+    return value.strip()
+
+
+def _optional_output_field(field_name, tool: str) -> str | None:
+    if field_name is None:
+        return None
+    if not isinstance(field_name, str):
+        raise InvalidArgumentError(
+            f"field_name {field_name!r} must be a field name.",
+            next_step=f"pass field_name as text, or omit it, then retry {tool}",
+        )
+    name = field_name.strip()
+    return name or None
+
+
+class TrajectoryLinesResult(BaseModel):
+    output_path: str
+    n_rows: int
+    n_points: int
+    n_lines: int
+    n_skipped: int
+    n_short: int
+    n_mixed_mode: int
+    crs: str
+    sample_rate: float
+    downsampled: bool
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_trajectory_lines(
+    input_path: Annotated[str, Field(description="Trajectory CSV. Defaults match qgis_render_trajectory: lon, lat, datetime, trip_id.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json. One line per trip_id, EPSG:4326.")],
+    lon_col: Annotated[str, Field(description="Longitude column.")] = "lon",
+    lat_col: Annotated[str, Field(description="Latitude column.")] = "lat",
+    time_col: Annotated[str, Field(description="Datetime column. Points stay in file order; this value is stored as the line's start and end.")] = "datetime",
+    id_col: Annotated[str, Field(description="Trip id column. One line per distinct value.")] = "trip_id",
+    mode_col: Annotated[str | None, Field(description="Optional mode column. Written when every point of the trip shares it; otherwise null.")] = None,
+    sample_rate: Annotated[float, Field(description="1 keeps every point. Below 1, keep every round(1/sample_rate) row, the same stride as qgis_render_trajectory. There is no downsample unless this is set below 1.")] = 1.0,
+    max_points: Annotated[int, Field(description="Stop and refuse when more points would be kept. The rest of the file is not read. Default 2000000. This does not downsample.")] = 2_000_000,
+) -> TrajectoryLinesResult:
+    """Write one line per trip from a trajectory CSV.
+
+    When to use: a ward clip, a mesh summary, or a layout that stacks tracks
+    needs the geometry ``qgis_render_trajectory`` draws and discards. Defaults
+    match that PNG tool (``lon``, ``lat``, ``datetime``, ``trip_id``, optional
+    mode). Points stay in file order. A trip with fewer than two points is
+    counted and not written. The CSV is streamed and refused past ``max_points``
+    rather than loaded whole. ``sample_rate`` below 1 is the only downsample.
+    The PNG tool is unchanged. The open project is unchanged. Full mode only.
+    No Processing.
+
+    Returns: ``TrajectoryLinesResult`` with ``n_lines``, ``n_points`` (valid
+    points after the stride, including trips too short to write), ``n_short``,
+    ``n_skipped``, and ``crs`` ``EPSG:4326``.
+
+    Chains into: ``qgis_clip``, ``qgis_length_in_zones``, ``qgis_compose_layout``.
+    """
+    from qgis_mcp_workflows.errors import (
+        ExecutorError,
+        FieldNotFoundError,
+        TrajectoryLinesEmptyError,
+        TrajectoryLinesTooManyError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+    from qgis_mcp_workflows.trajectory_lines import MAX_POINTS, check_max_points, check_sample_rate
+
+    tool = "qgis_trajectory_lines"
+    if not str(input_path).lower().endswith(".csv"):
+        raise InvalidArgumentError(
+            f"input_path {input_path!r} must be a trajectory CSV (.csv). "
+            "qgis_render_trajectory still draws a PNG from CSV or GPX.",
+            next_step="pass a .csv with lon, lat, datetime, and trip_id, then retry qgis_trajectory_lines",
+        )
+    abs_in = user_abs(input_path)
+    abs_out = _geometry_output(tool, output_path)
+    _refuse_committed_zones(abs_out, tool)
+    rate = check_sample_rate(sample_rate)
+    if rate is None:
+        raise InvalidArgumentError(
+            f"sample_rate {sample_rate!r} must be greater than 0 and at most 1. "
+            "1 keeps every point.",
+            next_step="pass sample_rate=1, or a fraction below 1, then retry qgis_trajectory_lines",
+        )
+    cap = check_max_points(max_points)
+    if cap is None:
+        raise InvalidArgumentError(
+            f"max_points {max_points!r} must be an integer from 1 to {MAX_POINTS}. "
+            "Past that cap the CSV is refused and the rest of the file is not read.",
+            next_step=f"pass max_points as an integer up to {MAX_POINTS}, then retry qgis_trajectory_lines",
+        )
+    lon_name = _column_name(lon_col, "lon_col", tool)
+    lat_name = _column_name(lat_col, "lat_col", tool)
+    time_name = _column_name(time_col, "time_col", tool)
+    id_name = _column_name(id_col, "id_col", tool)
+    mode_name = None
+    if mode_col is not None and str(mode_col).strip():
+        mode_name = _column_name(mode_col, "mode_col", tool)
+    _require_file("input_path", abs_in)
+    columns = _csv_fieldnames(abs_in, tool)
+    for required in (lon_name, lat_name, time_name, id_name):
+        if required not in columns:
+            raise FieldNotFoundError(required, columns)
+    if mode_name is not None and mode_name not in columns:
+        raise FieldNotFoundError(mode_name, columns)
+    params: dict = {
+        "input_path": abs_in,
+        "output_path": abs_out,
+        "lon_col": lon_name,
+        "lat_col": lat_name,
+        "time_col": time_name,
+        "id_col": id_name,
+        "sample_rate": rate,
+        "max_points": cap,
+    }
+    if mode_name is not None:
+        params["mode_col"] = mode_name
+    try:
+        result = get_executor().dispatch("trajectory_lines", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, tool, version="1.30.0")
+        message = err.message
+        if "TRAJECTORY_LINES_CAP" in message:
+            raise TrajectoryLinesTooManyError(message) from err
+        if "TRAJECTORY_LINES_EMPTY" in message:
+            raise TrajectoryLinesEmptyError(message) from err
+        if "TRAJECTORY_LINES_ARG" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="pass sample_rate greater than 0 and at most 1, and max_points up to 2000000, then retry qgis_trajectory_lines",
+            ) from err
+        if "FIELD_NOT_FOUND" in message:
+            raise _plugin_field_not_found(message, id_name) from err
+        if "LAYER_NOT_FOUND" in message:
+            from qgis_mcp_workflows.errors import LayerNotFoundError
+
+            raise LayerNotFoundError(_layer_named_in(message, abs_in)) from err
+        raise
+    return TrajectoryLinesResult(
+        output_path=user_abs(result["output_path"]),
+        n_rows=int(result.get("n_rows") or 0),
+        n_points=int(result.get("n_points") or 0),
+        n_lines=int(result.get("n_lines") or 0),
+        n_skipped=int(result.get("n_skipped") or 0),
+        n_short=int(result.get("n_short") or 0),
+        n_mixed_mode=int(result.get("n_mixed_mode") or 0),
+        crs=str(result.get("crs") or "EPSG:4326"),
+        sample_rate=float(result.get("sample_rate") or rate),
+        downsampled=bool(result.get("downsampled", rate < 1.0)),
+    )
+
+
+class LengthInZonesResult(BaseModel):
+    output_path: str
+    n_zones: int
+    n_lines: int
+    n_with_length: int
+    total_length_m: float
+    field_name: str
+    measure_crs: str
+    source_crs: str
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_length_in_zones(
+    zones_path: Annotated[str, Field(description="Polygon zones that keep their geometry and gain one length field.")],
+    lines_path: Annotated[str, Field(description="Lines to measure. A line that crosses a boundary is split for the sum.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json. Polygons stay in their own CRS.")],
+    field_name: Annotated[str | None, Field(description="New field. Default length_m. A name already on the polygons gets _2, _3, …")] = None,
+) -> LengthInZonesResult:
+    """Write each polygon with the metres of line that fall inside it.
+
+    When to use: vehicle-kilometres on a mesh, or rail kilometres in a ward,
+    as a ``value_field`` for ``qgis_render_choropleth`` or ``qgis_compose_panels``.
+    ``qgis_aggregate_to_zones`` counts a line once in every polygon it touches
+    and does not measure length. This tool does not add a length mode there.
+    A geographic line is measured in a projected CRS and the polygons are
+    written in their own CRS, the same rule as ``qgis_buffer``. The open
+    project is unchanged. Full mode only. No Processing.
+
+    Returns: ``LengthInZonesResult`` with ``field_name``, ``total_length_m``
+    (the sum of the field; a line in two overlapping zones is in both),
+    ``measure_crs`` and ``source_crs``.
+
+    Chains into: ``qgis_render_choropleth(zones_path=output_path, value_field=<field_name>)``.
+    """
+    from qgis_mcp_workflows.errors import (
+        ExecutorError,
+        LayerNotFoundError,
+        LengthCrsError,
+        LengthEmptyError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+
+    tool = "qgis_length_in_zones"
+    abs_zones = user_abs(zones_path)
+    abs_lines = user_abs(lines_path)
+    abs_out = _geometry_output(tool, output_path)
+    _refuse_committed_zones(abs_out, tool)
+    params: dict = {"zones_path": abs_zones, "lines_path": abs_lines, "output_path": abs_out}
+    written_name = _optional_output_field(field_name, tool)
+    if written_name:
+        params["field_name"] = written_name
+    try:
+        result = get_executor().dispatch("length_in_zones", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, tool, version="1.30.0")
+        message = err.message
+        if "LENGTH_CRS" in message:
+            raise LengthCrsError(message) from err
+        if "LENGTH_EMPTY" in message:
+            raise LengthEmptyError(message) from err
+        if "LENGTH_GEOMETRY" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="pass polygon zones_path and line lines_path, then retry qgis_length_in_zones",
+            ) from err
+        if "LENGTH_TOO_MANY" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="clip the layers with qgis_clip, then retry qgis_length_in_zones",
+            ) from err
+        if "LAYER_NOT_FOUND" in message:
+            raise LayerNotFoundError(_layer_named_in(message, abs_zones, abs_lines)) from err
+        raise
+    return LengthInZonesResult(
+        output_path=user_abs(result["output_path"]),
+        n_zones=int(result.get("n_zones") or 0),
+        n_lines=int(result.get("n_lines") or 0),
+        n_with_length=int(result.get("n_with_length") or 0),
+        total_length_m=float(result.get("total_length_m") or 0.0),
+        field_name=str(result.get("field_name") or written_name or "length_m"),
+        measure_crs=str(result.get("measure_crs") or ""),
+        source_crs=str(result.get("source_crs") or ""),
+    )
+
+
+class PolygonAreaResult(BaseModel):
+    output_path: str
+    n_input: int
+    n_output: int
+    n_with_area: int
+    total_area_m2: float
+    field_name: str
+    measure_crs: str
+    source_crs: str
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_polygon_area(
+    path: Annotated[str, Field(description="Polygon layer. The file is written in this CRS.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
+    field_name: Annotated[str | None, Field(description="New field, square metres. Default area_m2. A name already on the layer gets _2, _3, …")] = None,
+) -> PolygonAreaResult:
+    """Write each polygon with its area in square metres.
+
+    When to use: persons per km² on the 23 wards, or trips per km² on a mesh.
+    The zone files are EPSG:4326, so an expression area is square degrees.
+    This measures in a projected CRS, the same rule as ``qgis_buffer``, and
+    writes the polygons in the source CRS. It does not change ``qgis_expression``
+    and it does not rewrite the committed zone assets. The open project is
+    unchanged. Full mode only. No Processing.
+
+    Returns: ``PolygonAreaResult`` with ``field_name``, ``total_area_m2``,
+    ``measure_crs`` and ``source_crs``.
+
+    Chains into: ``qgis_expression`` (divide a count by this field),
+    ``qgis_render_choropleth``.
+    """
+    from qgis_mcp_workflows.errors import (
+        AreaCrsError,
+        AreaEmptyError,
+        ExecutorError,
+        LayerNotFoundError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+
+    tool = "qgis_polygon_area"
+    abs_path = user_abs(path)
+    abs_out = _geometry_output(tool, output_path)
+    _refuse_committed_zones(abs_out, tool)
+    params: dict = {"path": abs_path, "output_path": abs_out}
+    written_name = _optional_output_field(field_name, tool)
+    if written_name:
+        params["field_name"] = written_name
+    try:
+        result = get_executor().dispatch("polygon_area", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, tool, version="1.30.0")
+        message = err.message
+        if "AREA_CRS" in message:
+            raise AreaCrsError(message) from err
+        if "AREA_EMPTY" in message:
+            raise AreaEmptyError(message) from err
+        if "AREA_GEOMETRY" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="pass a polygon path, then retry qgis_polygon_area",
+            ) from err
+        if "AREA_TOO_MANY" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="clip the layer with qgis_clip, then retry qgis_polygon_area",
+            ) from err
+        if "LAYER_NOT_FOUND" in message:
+            raise LayerNotFoundError(_layer_named_in(message, abs_path)) from err
+        raise
+    return PolygonAreaResult(
+        output_path=user_abs(result["output_path"]),
+        n_input=int(result.get("n_input") or 0),
+        n_output=int(result.get("n_output") or 0),
+        n_with_area=int(result.get("n_with_area") or 0),
+        total_area_m2=float(result.get("total_area_m2") or 0.0),
+        field_name=str(result.get("field_name") or written_name or "area_m2"),
+        measure_crs=str(result.get("measure_crs") or ""),
+        source_crs=str(result.get("source_crs") or ""),
     )
 
 
@@ -5675,7 +6049,10 @@ def qgis_eval(
     not this tool. A reproject, centroids, exploding parts, points from
     longitude and latitude, or an extent polygon is qgis_recipe. A field
     summary, a key join, a raster sample, the nearest feature, or an erase
-    is the tool of that name. Use qgis_eval only when no workflow tool fits —
+    is the tool of that name. A trajectory CSV as lines is
+    qgis_trajectory_lines. Metres of line inside each polygon is
+    qgis_length_in_zones. Polygon area in square metres is qgis_polygon_area.
+    Use qgis_eval only when no workflow tool fits —
     an unusual processing
     algorithm, a custom symbology that ``qgis_style_*`` can't express, or
     interactive debugging. For routine work (load, style, render, export,
