@@ -208,7 +208,7 @@ ProjectSnapshot = {
 
 Summarize one field on a vector file or CSV (v1.29). Upstream `get_field_statistics` needs a layer id already in the project. This reads the file and does not add it to the project. The handler does not touch `iface`.
 
-A field QGIS marks numeric, or a text field whose non-null values are all numbers, returns `kind="numeric"`: `count`, `n_null`, `minimum`, `maximum`, `sum`, `mean`, and population `stdev` (divide by `count`, the same aggregate QGIS calls `stdev`). An all-null column is numeric with `count` 0. Any non-numeric value returns `kind="text"`: `distinct_count` and up to 50 `distinct_values` in first-seen order. `distinct_capped` is true when the distinct count stopped at 10,000, and `distinct_count` is then that cap. A text field with more than 200,000 features raises before the scan. Full mode only.
+A field QGIS marks numeric, or a text field whose non-null values are all numbers, returns `kind="numeric"`: `count`, `n_null`, `minimum`, `maximum`, `sum`, `mean`, and population `stdev` (divide by `count`, the same aggregate QGIS calls `stdev`). An all-null column is numeric with `count` 0. Any non-numeric value returns `kind="text"`: `distinct_count` and up to 50 `distinct_values` in first-seen order. `distinct_capped` is true when the distinct count stopped at 10,000, and `distinct_count` is then that cap. A text field with more than 200,000 features is refused. When the layer does not know its feature count (a CSV often reports none), the scan counts and stops at 200,000 instead of reading the file to the end. Full mode only.
 
 ```python
 FieldSummaryResult = {
@@ -421,7 +421,7 @@ Chains into: `qgis_compose_panels`, `qgis_render_choropleth`, `qgis_clip`, `qgis
 
 Write a key join (v1.29). Upstream `add_table_join` attaches a table inside the open project and writes no file. This copies table attributes onto point, line, or polygon features and writes GeoPackage or GeoJSON. `join_path` may be a CSV or a vector layer. The handler does not touch `iface`. The open project is unchanged. Full mode only. No Processing.
 
-Keys are text. `13101`, `13101.0`, and `"13101.0"` match. A boolean is `true` or `false`, not `1`. Blank text and non-finite numbers do not match. The first table row for a key wins; later rows increment `n_duplicate_keys`. `join_fields` omitted copies every table field, including the key. A name already on the target gets a `_j` suffix, then `_j2`. `keep_unmatched` true (the default) writes unmatched targets with nulls in the new fields. Zero matches raises `AttributeJoinEmptyError` and names sample keys from both sides. A target that is not point, line, or polygon raises `InvalidArgumentError`. Output formats match `qgis_buffer`.
+Keys are text. `13101`, `13101.0`, and `"13101.0"` match, because a trailing `.0` is dropped. A leading zero is part of the key: `013101` does not match `13101`, and `011002` does not match `11002` or `11002.0`. A boolean is `true` or `false`, not `1`. Blank text and non-finite numbers do not match. The first table row for a key wins; later rows increment `n_duplicate_keys`. `join_fields` omitted copies every table field, including the key. A name already on the target gets a `_j` suffix, then `_j2`. `keep_unmatched` true (the default) writes unmatched targets with nulls in the new fields. Zero matches raises `AttributeJoinEmptyError` and names sample keys from both sides. A target that is not point, line, or polygon raises `InvalidArgumentError`. Output formats match `qgis_buffer`.
 
 ```python
 AttributeJoinResult = {

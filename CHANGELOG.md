@@ -25,6 +25,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Full mode only. No Processing. Calls that omit arguments on tools that
 already existed dispatch the same body as before.
 
+### Fixed
+
+- `qgis_attribute_join` keeps a leading zero in a key. `013101` does not
+  match `13101`, and `011002` does not match `11002` or `11002.0`. A trailing
+  `.0` still matches (`13101`, `13101.0`, `"13101.0"`).
+- `qgis_field_summary` stops a text field at 200,000 values when the layer
+  does not know its feature count, instead of loading the whole CSV.
+
 ## v1.28.1 — 2026-12-17 — Mac and Windows launcher and install
 
 ### Fixed

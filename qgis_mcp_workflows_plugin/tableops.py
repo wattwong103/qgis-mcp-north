@@ -15,7 +15,7 @@ SAMPLE_LIMIT = 2000000
 SUMMARY_LIST_LIMIT = 200000
 DISTINCT_CAP = 10000
 DISTINCT_SAMPLE = 50
-_PLAIN_NUMBER = re.compile(r"^[+-]?\d+(\.\d+)?$")
+_INTEGER_TEXT = re.compile(r"^[+-]?\d+$")
 
 
 def delimited_csv_uri(absolute_path):
@@ -31,8 +31,10 @@ def delimited_csv_uri(absolute_path):
 def join_key(value):
     """Text key, or None when the value cannot join.
 
-    Whole numbers drop a trailing ``.0``. A boolean is ``true`` or ``false``,
-    not ``1``. Blank text and non-finite numbers do not join.
+    A trailing ``.0`` is dropped, so ``13101``, ``13101.0`` and ``"13101.0"``
+    match. A leading zero stays: ``"013101"`` is not ``13101``, and
+    ``"011002"`` is not ``11002`` or ``"11002.0"``. A boolean is ``true`` or
+    ``false``, not ``1``. Blank text and non-finite numbers do not join.
     """
     if value is None:
         return None
@@ -57,16 +59,20 @@ def _number_key(number):
 
 
 def _text_key(text):
-    head = text.lstrip("+-").split(".", 1)[0]
-    if len(head) > 15 or not _PLAIN_NUMBER.match(text):
-        return text
-    try:
-        number = float(text)
-    except ValueError:
-        return text
-    if not math.isfinite(number):
-        return text
-    return _number_key(number)
+    """Drop one trailing ``.0``. Leave every leading zero in place."""
+    if len(text) > 2 and text.endswith(".0"):
+        head = text[:-2]
+        if _INTEGER_TEXT.match(head):
+            return head
+    return text
+
+
+class SummaryTooMany(Exception):
+    """A text summary passed ``SUMMARY_LIST_LIMIT`` while reading values."""
+
+    def __init__(self, n):
+        self.n = n
+        Exception.__init__(self, field_too_many_detail(n))
 
 
 def table_index(keys):
@@ -200,15 +206,17 @@ def _text_result(values, n, n_null):
     }
 
 
-def summarize_values(values):
+def summarize_values(values, limit=SUMMARY_LIST_LIMIT):
     """Numeric summary, or a capped distinct list when any value is text.
 
     ``stdev`` is the population standard deviation (divide by ``count``),
     the same aggregate QGIS calls ``stdev``. An all-null column is numeric
     with ``count`` 0. ``distinct_capped`` means ``distinct_count`` stopped
-    at ``DISTINCT_CAP``. The sequence is read once into a list.
+    at ``DISTINCT_CAP``. Reading stops at ``limit`` values. One more raises
+    ``SummaryTooMany`` without pulling the rest of the sequence, including
+    when the caller does not know how many values there are.
     """
-    rows = list(values)
+    rows = []
     n = 0
     n_null = 0
     count = 0
@@ -217,8 +225,11 @@ def summarize_values(values):
     minimum = None
     maximum = None
     saw_text = False
-    for value in rows:
+    for value in values:
         n += 1
+        if n > limit:
+            raise SummaryTooMany(n)
+        rows.append(value)
         if value is None:
             n_null += 1
             continue

@@ -1671,7 +1671,9 @@ def qgis_field_summary(
     whose values are all numbers) returns ``kind="numeric"`` with population
     ``stdev``. Any other text returns ``kind="text"`` with up to 50 distinct
     values. ``distinct_capped`` means the distinct count stopped at 10,000.
-    A text field with more than 200,000 features is refused. Full mode only.
+    A text field with more than 200,000 features is refused. When the file
+    does not report a feature count, the scan counts and stops at that cap.
+    Full mode only.
 
     Returns: ``FieldSummaryResult``.
 
@@ -1742,7 +1744,7 @@ def qgis_attribute_join(
     join_path: Annotated[str, Field(description="CSV or vector table whose attributes are copied by key.")],
     output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
     target_field: Annotated[str, Field(description="Key field on the target layer.")],
-    join_field: Annotated[str, Field(description="Key field on the table. 13101 matches 13101.0 and '13101'.")],
+    join_field: Annotated[str, Field(description="Key field on the table. 13101 matches 13101.0 and '13101'. A leading zero stays, so 013101 is not 13101.")],
     join_fields: Annotated[
         list[str] | None,
         Field(description="Table fields to copy. Omit to copy every field. A name already on the target gets a _j suffix."),

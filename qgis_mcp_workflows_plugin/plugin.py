@@ -5853,6 +5853,7 @@ class QgisMCPServer(QObject):
         """Numeric or distinct summary of one field. Does not touch the project or iface."""
         from .tableops import (
             SUMMARY_LIST_LIMIT,
+            SummaryTooMany,
             field_missing_detail,
             field_too_many_detail,
             summarize_numeric,
@@ -5879,10 +5880,15 @@ class QgisMCPServer(QObject):
 
         if numeric:
             summary = summarize_numeric(_values())
-        elif n_known < 0 or n_known <= SUMMARY_LIST_LIMIT:
-            summary = summarize_values(_values())
-        else:
+        elif n_known > SUMMARY_LIST_LIMIT:
             raise Exception(field_too_many_detail(n_known))
+        else:
+            # featureCount() is -1 when OGR does not know (typical for CSV).
+            # Count while reading and stop at the same cap. Do not load the file.
+            try:
+                summary = summarize_values(_values())
+            except SummaryTooMany as err:
+                raise Exception(field_too_many_detail(err.n))
         summary["field"] = field
         summary["geometry_type"] = self._geom_label(layer)
         summary["crs"] = self._crs_label(layer)

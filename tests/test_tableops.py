@@ -9,6 +9,8 @@ import pytest
 from qgis_mcp_workflows_plugin.tableops import (
     DISTINCT_CAP,
     PAIR_LIMIT,
+    SUMMARY_LIST_LIMIT,
+    SummaryTooMany,
     as_number,
     attr_join_empty_detail,
     delimited_csv_uri,
@@ -45,6 +47,28 @@ def test_join_key_matches_whole_numbers_and_refuses_blanks():
     assert join_key("  ") is None
     assert join_key(float("nan")) is None
     assert join_key("1e2") == "1e2"
+
+
+def test_join_key_keeps_two_zero_padded_codes_apart():
+    padded_a = join_key("013101")
+    padded_b = join_key("011002")
+    assert padded_a == "013101"
+    assert padded_b == "011002"
+    assert padded_a != padded_b
+    assert padded_a != join_key(13101)
+    assert padded_a != join_key("13101.0")
+    assert padded_b != join_key(11002)
+    assert padded_b != join_key(11002.0)
+    assert padded_b != join_key("11002.0")
+    assert join_key("011002.0") == "011002"
+    assert join_key("13101.0") == join_key(13101) == join_key(13101.0)
+    index, _duplicates = table_index([padded_a, padded_b])
+    rows, matched = match_keys(
+        [join_key("13101"), join_key("11002.0"), padded_a, padded_b],
+        index,
+    )
+    assert rows == [None, None, 0, 1]
+    assert matched == 2
 
 
 def test_table_index_keeps_the_first_row_and_counts_repeats():
@@ -86,6 +110,23 @@ def test_numeric_summary_uses_population_stdev_and_text_is_distinct():
     streamed = summarize_numeric(["4", None, "6"])
     assert streamed["mean"] == 5
     assert streamed["n_null"] == 1
+
+
+def test_summarize_values_stops_when_the_feature_count_is_unknown():
+    """A CSV often has featureCount() == -1. The scan must still stop."""
+    pulled = [0]
+
+    def values():
+        while True:
+            pulled[0] += 1
+            yield f"code-{pulled[0]}"
+
+    with pytest.raises(SummaryTooMany) as caught:
+        summarize_values(values(), limit=3)
+    assert caught.value.n == 4
+    assert pulled[0] == 4
+    assert SUMMARY_LIST_LIMIT == 200000
+    assert "FIELD_SUMMARY_TOO_MANY" in str(caught.value)
 
 
 def test_distinct_cap_stops():

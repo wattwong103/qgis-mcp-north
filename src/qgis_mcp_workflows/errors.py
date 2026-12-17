@@ -550,6 +550,7 @@ class AttributeJoinEmptyError(QgisMcpWorkflowsError):
         super().__init__(
             f"{detail} "
             f"Keys are compared as text, and a whole number matches with or without a trailing .0. "
+            f"A leading zero stays, so 013101 is not 13101. "
             f"Next: call qgis_field_summary on both fields, or qgis_layer_inspect, and retry "
             f"qgis_attribute_join with the key fields that share values."
         )
