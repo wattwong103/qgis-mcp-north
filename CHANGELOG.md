@@ -18,6 +18,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   second install no longer runs `rmtree` on it (that raises, or deletes the
   plugin tree). If a symlink is denied, `mklink /J` has to succeed or the
   installer stops, instead of printing `Linked` after a failed `mklink`.
+  `mklink` gets the link and the plugin as its own arguments. One pre-quoted
+  string was escaped again for `cmd /c`, and each path arrived as `\C:\...\`.
 - MCP configs written for one machine store the absolute `uv` / `uvx`, so a
   desktop client can spawn the server when it does not inherit the shell PATH.
   Configs that sync with the repo still say `uv`. The Grok TOML fallback

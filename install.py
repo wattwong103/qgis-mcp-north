@@ -442,10 +442,14 @@ def _remove_path(path: Path) -> None:
 
 
 def _windows_junction(target: Path, source: Path) -> None:
-    """``mklink /J``. A non-zero exit used to be ignored, and install still said Linked."""
-    command = f'mklink /J "{target}" "{source}"'
+    """``mklink /J``. A non-zero exit used to be ignored, and install still said Linked.
+
+    The arguments stay separate. One pre-quoted string (``mklink /J "link"
+    "target"``) is escaped again by ``list2cmdline``, and ``cmd /c`` then
+    strips the outer quotes, so each path arrives as ``\\C:\\...\\``.
+    """
     result = subprocess.run(
-        ["cmd", "/d", "/c", command],
+        ["cmd", "/d", "/c", "mklink", "/J", str(target), str(source)],
         capture_output=True,
         text=True,
     )

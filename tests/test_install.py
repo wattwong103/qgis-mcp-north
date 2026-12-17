@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -473,6 +473,72 @@ def test_uninstall_removes_a_windows_junction_not_the_tree(install_mod, monkeypa
     assert (install_mod.PLUGIN_SRC / "metadata.txt").is_file()
 
 
+def _command_after_cmd_c(cmdline: str) -> str:
+    """What ``cmd /c`` executes, including its quote stripping.
+
+    If the text after ``/c`` starts with a quote and there are more than two
+    quotes, cmd drops the first quote and the last quote. A backslash is not
+    an escape. ``mklink /J \\"C:\\dir\\"`` therefore becomes the path
+    ``\\C:\\dir\\``.
+    """
+    rest = cmdline.split(" /c ", 1)[1]
+    if not rest.startswith('"') or rest.count('"') <= 2:
+        return rest
+    body = rest[1:]
+    last = body.rfind('"')
+    return body[:last] + body[last + 1 :]
+
+
+def _cmd_argv(command: str) -> list[str]:
+    """Split a cmd command line. A quote toggles quoting; ``\\`` stays literal."""
+    args: list[str] = []
+    buf: list[str] = []
+    quoted = False
+    for char in command:
+        if char == '"':
+            quoted = not quoted
+            continue
+        if char == " " and not quoted:
+            if buf:
+                args.append("".join(buf))
+                buf = []
+            continue
+        buf.append(char)
+    if buf:
+        args.append("".join(buf))
+    return args
+
+
+def test_windows_junction_command_survives_cmd_quoting(install_mod, monkeypatch):
+    """``mklink`` paths must still be the real paths after list2cmdline and cmd /c.
+
+    One pre-quoted string, ``mklink /J "link" "target"``, is escaped again by
+    list2cmdline. cmd then strips the outer quotes and leaves ``\\C:\\...\\``.
+    """
+    link = Path(r"C:\Users\me\AppData\Roaming\QGIS\QGIS3\profiles\default\python\plugins\qgis_mcp_workflows_plugin")
+    source = Path(r"C:\Users\me\Documents\qgis mcp north\qgis_mcp_workflows_plugin")
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append([str(part) for part in cmd])
+
+        class R:
+            returncode = 0
+            stdout = "Junction created"
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod, "_is_dir_link", lambda path: path == link)
+    install_mod._windows_junction(link, source)
+
+    cmdline = subprocess.list2cmdline(captured[0])
+    parsed = _cmd_argv(_command_after_cmd_c(cmdline))
+    assert parsed[0].lower() == "mklink"
+    assert parsed[1:] == ["/J", str(link), str(source)]
+
+
 def test_windows_symlink_denial_uses_mklink_junction(install_mod, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
@@ -484,9 +550,8 @@ def test_windows_symlink_denial_uses_mklink_junction(install_mod, monkeypatch):
     seen: list = []
 
     def fake_run(cmd, **kwargs):
-        seen.append(cmd)
-        quoted = re.findall(r'"([^"]*)"', cmd[-1])
-        os.symlink(quoted[1], quoted[0], target_is_directory=True)
+        seen.append(list(cmd))
+        os.symlink(cmd[-1], cmd[-2], target_is_directory=True)
 
         class R:
             returncode = 0
@@ -497,7 +562,10 @@ def test_windows_symlink_denial_uses_mklink_junction(install_mod, monkeypatch):
 
     monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
     target = install_mod.install_plugin("default")
-    assert seen and "mklink" in seen[0][-1] and "/J" in seen[0][-1]
+    assert seen[0][:5] == ["cmd", "/d", "/c", "mklink", "/J"]
+    parsed = _cmd_argv(_command_after_cmd_c(subprocess.list2cmdline(seen[0])))
+    assert parsed[0].lower() == "mklink"
+    assert Path(parsed[2]).resolve() == install_mod.PLUGIN_SRC.resolve()
     assert target.is_symlink()
     assert target.resolve() == install_mod.PLUGIN_SRC.resolve()
 
