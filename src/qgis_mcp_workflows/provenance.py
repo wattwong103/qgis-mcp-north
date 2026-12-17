@@ -246,6 +246,10 @@ WRITTEN_BY_MODEL: dict[str, Callable[[Any], list[str]]] = {
     "ZonalStatsResult": lambda r: [r.output_path],
     "ExpressionResult": lambda r: [r.output_path],
     "RecipeResult": lambda r: [r.output_path],
+    "AttributeJoinResult": lambda r: [r.output_path],
+    "SampleRasterResult": lambda r: [r.output_path],
+    "NearestResult": lambda r: [r.output_path],
+    "EraseResult": lambda r: [r.output_path],
 }
 # Results that name a file which is not a figure: the replay script itself.
 NOT_RECORDED_MODELS = frozenset({"SessionExportResult"})

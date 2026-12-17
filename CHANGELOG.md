@@ -3,6 +3,46 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v1.29.0 — 2026-12-17 — field summary, key join, raster sample, nearest, erase
+
+### Added
+
+- `qgis_field_summary`: min, max, sum, mean, and population stdev of one field
+  on a file, or distinct values when the field is text. The open project is
+  unchanged. Upstream `get_field_statistics` needs a layer already in QGIS.
+- `qgis_attribute_join`: copy a CSV or table onto points, lines, or polygons
+  by a shared key and write GeoPackage or GeoJSON. `13101` matches `13101.0`.
+  The first row for a key wins. Upstream `add_table_join` only joins inside
+  the open project.
+- `qgis_sample_raster`: write each point with the raster value under it.
+  Sampling uses the raster CRS; the file stays in the point CRS.
+- `qgis_nearest`: copy the nearest feature and the distance in metres.
+  A geographic layer is measured in a projected CRS and written back in the
+  source CRS. `qgis_spatial_join` still has no nearest predicate.
+- `qgis_erase`: drop the part of each feature inside a polygon mask.
+  `qgis_clip` still keeps the inside.
+
+Full mode only. No Processing. Calls that omit arguments on tools that
+already existed dispatch the same body as before.
+
+### Fixed
+
+- `qgis_attribute_join` keeps a leading zero in a key. `013101` does not
+  match `13101`, and `011002` does not match `11002` or `11002.0`. A trailing
+  `.0` still matches (`13101`, `13101.0`, `"13101.0"`).
+- `qgis_field_summary` stops a text field at 200,000 values when the layer
+  does not know its feature count, instead of loading the whole CSV.
+- A blank cell in a text field counts as null, so a column of numbers with
+  empty cells stays a numeric summary.
+- A missing field name on `qgis_field_summary`, `qgis_attribute_join`, and
+  `qgis_nearest` reports that field and the names that exist.
+- A CSV path with a space or a `?` cannot change the delimited-text options,
+  and type detection stays off so a leading zero in a key survives.
+- `qgis_attribute_join` and `qgis_nearest` write the source CRS even when it
+  has no EPSG code. A raster value past the raster edge stays null.
+  `qgis_erase` writes nothing when the overlay cannot be transformed or
+  unioned, and it does not keep a line left over from a polygon.
+
 ## v1.28.1 — 2026-12-17 — Mac and Windows launcher and install
 
 ### Fixed

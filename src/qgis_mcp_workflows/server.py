@@ -115,8 +115,11 @@ pipelines (PFLOW, GUFM). First call qgis_ping / qgis_diagnose. Then:
   qgis_aggregate_to_zones to count or sum points or lines onto polygons;
   qgis_zonal_stats for raster-per-polygon (JAXA LULC onto zones; majority and a class histogram).
 - qgis_buffer (metres; a geographic layer is measured in a projected CRS),
-  qgis_dissolve, qgis_clip, and qgis_voronoi write a polygon or line file
+  qgis_dissolve, qgis_clip, qgis_erase, and qgis_voronoi write a polygon or line file
   another tool can join. qgis_render_catchment stays the Voronoi PNG.
+- qgis_field_summary for min/max/mean of a file. qgis_attribute_join writes a
+  key join (CSV onto polygons). qgis_sample_raster writes a raster value onto
+  each point. qgis_nearest copies the nearest feature and its distance in metres.
 - qgis_make_grid(extent, output_path, cell_m, crs) writes a metre fishnet of
   square polygons. crs is a projected metre CRS. This does not replace
   assets/zones_mesh_l3.gpkg (JIS L3 from scripts/build_gufm_zones.py).
@@ -1297,6 +1300,88 @@ def _layer_named_in(message: str, *paths: str) -> str:
     return paths[0]
 
 
+def _plugin_name_list(text: str) -> list[str]:
+    """Names from a plugin ``Available: ['a', 'b']`` fragment."""
+    body = text.strip()
+    if body.startswith("["):
+        end = body.find("]")
+        if end >= 0:
+            body = body[1:end]
+    names: list[str] = []
+    for part in body.split(","):
+        name = part.strip().strip("'\"")
+        if name:
+            names.append(name)
+    return names
+
+
+def _plugin_field_not_found(message: str, fallback: str):
+    """The plugin names the missing field and the fields that do exist."""
+    from qgis_mcp_workflows.errors import FieldNotFoundError
+
+    field = fallback
+    available: list[str] = []
+    _head, sep, tail = message.partition("FIELD_NOT_FOUND:")
+    if sep:
+        before, marker, after = tail.partition("Available:")
+        raw = before.strip()
+        if raw.endswith("."):
+            raw = raw[:-1].rstrip()
+        if raw:
+            field = raw
+        if marker:
+            available = _plugin_name_list(after)
+    return FieldNotFoundError(field, available)
+
+
+def _plugin_too_old(err, tool: str):
+    """Re-raise when the running plugin has no handler for a 1.29 command."""
+    from qgis_mcp_workflows.errors import ExecutorError
+
+    if "Unknown command type" not in err.message:
+        return
+    raise ExecutorError(
+        err.command,
+        f"the QGIS plugin is older than this server ({tool} arrived in 1.29.0). "
+        "Next: restart QGIS so it loads the plugin from this checkout "
+        "(python install.py links it), or restart the MCP server on headless, then retry",
+    ) from err
+
+
+def _require_field(value: str, argument: str, tool: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidArgumentError(
+            f"{argument} must be a field name.",
+            next_step=f"pass {argument}, then retry {tool}",
+        )
+    return value.strip()
+
+
+def _require_field_list(values: list[str] | None, tool: str) -> list[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, str) or not isinstance(values, (list, tuple)) or len(values) == 0:
+        raise InvalidArgumentError(
+            "join_fields must be a non-empty list of field names, or omitted to copy every field.",
+            next_step=f"pass join_fields as a list of names, or omit it, then retry {tool}",
+        )
+    out: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            raise InvalidArgumentError(
+                f"join_fields entries must be field names, got {item!r}.",
+                next_step=f"pass join_fields as a list of names, then retry {tool}",
+            )
+        out.append(item.strip())
+    return out
+
+
+def _optional_float(value):
+    if value is None or isinstance(value, bool):
+        return None
+    return float(value)
+
+
 class BufferResult(BaseModel):
     output_path: str
     n_input: int
@@ -1582,6 +1667,484 @@ def _refuse_l3_mesh_asset(abs_out: str, tool: str) -> None:
             "from scripts/build_gufm_zones.py.",
             next_step=f"pass a different output_path, then retry {tool}",
         )
+
+
+class FieldSummaryResult(BaseModel):
+    path: str
+    field: str
+    kind: str
+    geometry_type: str
+    crs: str
+    n_features: int
+    n_null: int
+    count: int
+    minimum: float | None = None
+    maximum: float | None = None
+    sum: float | None = None
+    mean: float | None = None
+    stdev: float | None = None
+    distinct_count: int | None = None
+    distinct_values: list[str] | None = None
+    distinct_capped: bool = False
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_field_summary(
+    path: Annotated[str, Field(description="Vector layer or CSV to summarize. The open project is not changed.")],
+    field: Annotated[str, Field(description="Field to summarize. A numeric field returns min, max, sum, mean and stdev.")],
+) -> FieldSummaryResult:
+    """Summarize one field on a file.
+
+    When to use: choose choropleth breaks, or check a join key, without loading
+    the layer into the project. Upstream ``get_field_statistics`` needs a layer
+    id already in QGIS. This reads the file. A numeric field (or a text field
+    whose values are all numbers) returns ``kind="numeric"`` with population
+    ``stdev``. Blank text counts as null. Any other text returns ``kind="text"`` with up to 50 distinct
+    values. ``distinct_capped`` means the distinct count stopped at 10,000.
+    A text field with more than 200,000 features is refused. When the file
+    does not report a feature count, the scan counts and stops at that cap.
+    Full mode only.
+
+    Returns: ``FieldSummaryResult``.
+
+    Chains into: ``qgis_style_graduated``, ``qgis_attribute_join``.
+    """
+    from qgis_mcp_workflows.errors import ExecutorError, LayerNotFoundError
+    from qgis_mcp_workflows.executors import get_executor
+
+    column = _require_field(field, "field", "qgis_field_summary")
+    abs_path = user_abs(path)
+    try:
+        result = get_executor().dispatch(
+            "field_summary", {"path": abs_path, "field": column}, timeout=300
+        )
+    except ExecutorError as err:
+        _plugin_too_old(err, "qgis_field_summary")
+        if "FIELD_NOT_FOUND" in err.message:
+            raise _plugin_field_not_found(err.message, column) from err
+        if "LAYER_NOT_FOUND" in err.message:
+            raise LayerNotFoundError(abs_path) from err
+        if "FIELD_SUMMARY_TOO_MANY" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step="filter the layer with qgis_expression, then retry qgis_field_summary",
+            ) from err
+        raise
+    distinct = result.get("distinct_values")
+    return FieldSummaryResult(
+        path=abs_path,
+        field=str(result.get("field") or column),
+        kind=str(result.get("kind") or ""),
+        geometry_type=str(result.get("geometry_type") or ""),
+        crs=str(result.get("crs") or ""),
+        n_features=int(result.get("n_features") or 0),
+        n_null=int(result.get("n_null") or 0),
+        count=int(result.get("count") or 0),
+        minimum=_optional_float(result.get("minimum")),
+        maximum=_optional_float(result.get("maximum")),
+        sum=_optional_float(result.get("sum")),
+        mean=_optional_float(result.get("mean")),
+        stdev=_optional_float(result.get("stdev")),
+        distinct_count=None if result.get("distinct_count") is None else int(result["distinct_count"]),
+        distinct_values=None if distinct is None else [str(item) for item in distinct],
+        distinct_capped=bool(result.get("distinct_capped") or False),
+    )
+
+
+class AttributeJoinResult(BaseModel):
+    output_path: str
+    n_target: int
+    n_join: int
+    n_matched: int
+    n_unmatched: int
+    n_output: int
+    n_duplicate_keys: int
+    joined_fields: list[str]
+    target_field: str
+    join_field: str
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_attribute_join(
+    target_path: Annotated[str, Field(description="Points, lines, or polygons that keep their geometry.")],
+    join_path: Annotated[str, Field(description="CSV or vector table whose attributes are copied by key.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
+    target_field: Annotated[str, Field(description="Key field on the target layer.")],
+    join_field: Annotated[str, Field(description="Key field on the table. 13101 matches 13101.0 and '13101'. A leading zero stays, so 013101 is not 13101.")],
+    join_fields: Annotated[
+        list[str] | None,
+        Field(description="Table fields to copy. Omit to copy every field. A name already on the target gets a _j suffix."),
+    ] = None,
+    prefix: Annotated[str, Field(description="Prefix for copied field names.")] = "",
+    keep_unmatched: Annotated[bool, Field(description="Keep target features with no key match. Their new fields are null.")] = True,
+) -> AttributeJoinResult:
+    """Join a table onto a layer by a shared key and write a file.
+
+    When to use: attach a CSV of ward counts to polygons and keep the file,
+    instead of joining only inside a choropleth render. Upstream
+    ``add_table_join`` joins inside the open project and writes nothing.
+    The first table row for a key wins; later copies are ``n_duplicate_keys``.
+    The open project is unchanged. Full mode only. No Processing.
+
+    Returns: ``AttributeJoinResult`` with match counts and ``joined_fields``.
+
+    Chains into: ``qgis_render_choropleth``, ``qgis_expression``.
+    """
+    from qgis_mcp_workflows.errors import (
+        AttributeJoinEmptyError,
+        ExecutorError,
+        LayerNotFoundError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+
+    target_key = _require_field(target_field, "target_field", "qgis_attribute_join")
+    table_key = _require_field(join_field, "join_field", "qgis_attribute_join")
+    if not isinstance(prefix, str):
+        raise InvalidArgumentError(
+            "prefix must be a string.",
+            next_step="pass prefix as text, or omit it, then retry qgis_attribute_join",
+        )
+    if not isinstance(keep_unmatched, bool):
+        raise InvalidArgumentError(
+            "keep_unmatched must be true or false.",
+            next_step="pass keep_unmatched as a boolean, then retry qgis_attribute_join",
+        )
+    columns = _require_field_list(join_fields, "qgis_attribute_join")
+    abs_target = user_abs(target_path)
+    abs_join = user_abs(join_path)
+    abs_out = _geometry_output("qgis_attribute_join", output_path)
+    params: dict = {
+        "target_path": abs_target,
+        "join_path": abs_join,
+        "output_path": abs_out,
+        "target_field": target_key,
+        "join_field": table_key,
+        "prefix": prefix,
+        "keep_unmatched": keep_unmatched,
+    }
+    if columns is not None:
+        params["join_fields"] = columns
+    try:
+        result = get_executor().dispatch("attribute_join", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, "qgis_attribute_join")
+        if "ATTR_JOIN_EMPTY" in err.message:
+            raise AttributeJoinEmptyError(err.message) from err
+        if "ATTR_JOIN_GEOMETRY" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step="pass a point, line, or polygon target_path, then retry qgis_attribute_join",
+            ) from err
+        if "FIELD_NOT_FOUND" in err.message:
+            raise _plugin_field_not_found(err.message, target_key) from err
+        if "LAYER_NOT_FOUND" in err.message:
+            raise LayerNotFoundError(_layer_named_in(err.message, abs_target, abs_join)) from err
+        raise
+    return AttributeJoinResult(
+        output_path=user_abs(result["output_path"]),
+        n_target=int(result.get("n_target") or 0),
+        n_join=int(result.get("n_join") or 0),
+        n_matched=int(result.get("n_matched") or 0),
+        n_unmatched=int(result.get("n_unmatched") or 0),
+        n_output=int(result.get("n_output") or 0),
+        n_duplicate_keys=int(result.get("n_duplicate_keys") or 0),
+        joined_fields=list(result.get("joined_fields") or []),
+        target_field=str(result.get("target_field") or target_key),
+        join_field=str(result.get("join_field") or table_key),
+    )
+
+
+class SampleRasterResult(BaseModel):
+    output_path: str
+    n_input: int
+    n_with_value: int
+    n_nodata: int
+    field_name: str
+    band: int
+    points_crs: str
+    raster_crs: str
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_sample_raster(
+    points_path: Annotated[str, Field(description="Point layer. A multipart point uses its first vertex.")],
+    raster_path: Annotated[str, Field(description="Raster sampled at each point. Band 1 is the default.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
+    band: Annotated[int, Field(description="Raster band, starting at 1.")] = 1,
+    field_name: Annotated[str, Field(description="New field for the sampled value. A collision gets _2.")] = "raster_value",
+) -> SampleRasterResult:
+    """Write each point with the raster value under it.
+
+    When to use: attach a JAXA land-cover class, or a DEM height, to stops.
+    Upstream ``sample_raster_values`` returns values for a layer already in
+    the project. This writes a point file and leaves the project unchanged.
+    Points are transformed into the raster CRS for the sample and written
+    back in their own CRS. Nodata and points outside the raster are null and
+    counted in ``n_nodata``. A value read past the raster edge is not kept.
+    If every point is null, the call fails and names
+    both CRS. Full mode only. No Processing.
+
+    Returns: ``SampleRasterResult`` with ``n_with_value`` and ``field_name``.
+
+    Chains into: ``qgis_style_categorized``, ``qgis_aggregate_to_zones``.
+    """
+    from qgis_mcp_workflows.errors import (
+        ExecutorError,
+        LayerNotFoundError,
+        SampleRasterEmptyError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+
+    if isinstance(band, bool) or not isinstance(band, int) or band < 1:
+        raise InvalidArgumentError(
+            f"band {band!r} must be an integer starting at 1.",
+            next_step="pass band as 1 or higher, then retry qgis_sample_raster",
+        )
+    column = _require_field(field_name, "field_name", "qgis_sample_raster")
+    abs_points = user_abs(points_path)
+    abs_raster = user_abs(raster_path)
+    abs_out = _geometry_output("qgis_sample_raster", output_path)
+    params = {
+        "points_path": abs_points,
+        "raster_path": abs_raster,
+        "output_path": abs_out,
+        "band": band,
+        "field_name": column,
+    }
+    try:
+        result = get_executor().dispatch("sample_raster", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, "qgis_sample_raster")
+        if "SAMPLE_EMPTY" in err.message:
+            raise SampleRasterEmptyError(err.message) from err
+        if "SAMPLE_GEOMETRY" in err.message or "SAMPLE_BAND" in err.message or "SAMPLE_TOO_MANY" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step="call qgis_layer_inspect on the points and the raster, then retry qgis_sample_raster",
+            ) from err
+        if "LAYER_NOT_FOUND" in err.message:
+            raise LayerNotFoundError(_layer_named_in(err.message, abs_points, abs_raster)) from err
+        raise
+    return SampleRasterResult(
+        output_path=user_abs(result["output_path"]),
+        n_input=int(result.get("n_input") or 0),
+        n_with_value=int(result.get("n_with_value") or 0),
+        n_nodata=int(result.get("n_nodata") or 0),
+        field_name=str(result.get("field_name") or column),
+        band=int(result.get("band") or band),
+        points_crs=str(result.get("points_crs") or ""),
+        raster_crs=str(result.get("raster_crs") or ""),
+    )
+
+
+class NearestResult(BaseModel):
+    output_path: str
+    n_target: int
+    n_join: int
+    n_matched: int
+    n_unmatched: int
+    n_output: int
+    distance_field: str
+    measure_crs: str
+    max_distance_m: float | None = None
+    joined_fields: list[str]
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_nearest(
+    target_path: Annotated[str, Field(description="Points, lines, or polygons that keep their geometry.")],
+    join_path: Annotated[str, Field(description="Points, lines, or polygons to search. The nearest feature is copied.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
+    max_distance_m: Annotated[
+        float | None,
+        Field(description="Keep a match only when it is at most this many metres away. 0 keeps intersections. Omit for no limit."),
+    ] = None,
+    join_fields: Annotated[
+        list[str] | None,
+        Field(description="Join-layer fields to copy. Omit to copy every field."),
+    ] = None,
+    prefix: Annotated[str, Field(description="Prefix for copied field names.")] = "",
+    keep_unmatched: Annotated[bool, Field(description="Keep targets with no match. Their new fields are null.")] = True,
+    distance_field: Annotated[str, Field(description="Field that stores the distance in metres.")] = "distance_m",
+) -> NearestResult:
+    """Copy the nearest feature onto each target and record the distance in metres.
+
+    When to use: the nearest station for each ward, or the nearest stop along
+    a line. ``qgis_spatial_join`` tests intersects, contains, within, touches,
+    overlaps, crosses, and equals. It does not measure a nearest feature.
+    Distance is 0 when the geometries intersect. Lines and polygons use that
+    geometry distance, not a centroid. A tie keeps the earliest join feature.
+    A geographic target is measured in a UTM zone (EPSG:3995 or EPSG:3031 near
+    the poles) and the file is written in the source CRS. More than 250,000
+    pairs is refused. The open project is unchanged. Full mode only. No Processing.
+
+    Returns: ``NearestResult`` with ``distance_field`` and ``measure_crs``.
+
+    Chains into: ``qgis_render_choropleth``, ``qgis_expression``.
+    """
+    from qgis_mcp_workflows.errors import (
+        ExecutorError,
+        LayerNotFoundError,
+        NearestCrsError,
+        NearestEmptyError,
+    )
+    from qgis_mcp_workflows.executors import get_executor
+
+    if not isinstance(prefix, str):
+        raise InvalidArgumentError(
+            "prefix must be a string.",
+            next_step="pass prefix as text, or omit it, then retry qgis_nearest",
+        )
+    if not isinstance(keep_unmatched, bool):
+        raise InvalidArgumentError(
+            "keep_unmatched must be true or false.",
+            next_step="pass keep_unmatched as a boolean, then retry qgis_nearest",
+        )
+    cap = None
+    if max_distance_m is not None:
+        if isinstance(max_distance_m, bool) or not isinstance(max_distance_m, (int, float)):
+            bad = True
+            metres = 0.0
+        else:
+            bad = False
+            metres = float(max_distance_m)
+        if bad or not math.isfinite(metres) or metres < 0.0:
+            raise InvalidArgumentError(
+                f"max_distance_m {max_distance_m!r} must be metres, zero or greater.",
+                next_step="pass max_distance_m as a number of metres, or omit it, then retry qgis_nearest",
+            )
+        cap = metres
+    dist_name = _require_field(distance_field, "distance_field", "qgis_nearest")
+    columns = _require_field_list(join_fields, "qgis_nearest")
+    abs_target = user_abs(target_path)
+    abs_join = user_abs(join_path)
+    abs_out = _geometry_output("qgis_nearest", output_path)
+    params: dict = {
+        "target_path": abs_target,
+        "join_path": abs_join,
+        "output_path": abs_out,
+        "prefix": prefix,
+        "keep_unmatched": keep_unmatched,
+        "distance_field": dist_name,
+    }
+    if cap is not None:
+        params["max_distance_m"] = cap
+    if columns is not None:
+        params["join_fields"] = columns
+    try:
+        result = get_executor().dispatch("nearest", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, "qgis_nearest")
+        if "NEAREST_EMPTY" in err.message:
+            raise NearestEmptyError(err.message) from err
+        if "NEAREST_CRS" in err.message:
+            raise NearestCrsError(err.message) from err
+        if "NEAREST_GEOMETRY" in err.message or "NEAREST_TOO_MANY" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step="call qgis_layer_inspect on both paths, then retry qgis_nearest",
+            ) from err
+        if "FIELD_NOT_FOUND" in err.message:
+            raise _plugin_field_not_found(err.message, columns[0] if columns else "?") from err
+        if "LAYER_NOT_FOUND" in err.message:
+            raise LayerNotFoundError(_layer_named_in(err.message, abs_target, abs_join)) from err
+        raise
+    echoed = result.get("max_distance_m")
+    return NearestResult(
+        output_path=user_abs(result["output_path"]),
+        n_target=int(result.get("n_target") or 0),
+        n_join=int(result.get("n_join") or 0),
+        n_matched=int(result.get("n_matched") or 0),
+        n_unmatched=int(result.get("n_unmatched") or 0),
+        n_output=int(result.get("n_output") or 0),
+        distance_field=str(result.get("distance_field") or dist_name),
+        measure_crs=str(result.get("measure_crs") or ""),
+        max_distance_m=None if echoed is None else float(echoed),
+        joined_fields=list(result.get("joined_fields") or []),
+    )
+
+
+class EraseResult(BaseModel):
+    output_path: str
+    n_input: int
+    n_overlay: int
+    n_output: int
+
+
+@_maybe_tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, idempotentHint=True, destructiveHint=False, openWorldHint=True
+    )
+)
+def qgis_erase(
+    path: Annotated[str, Field(description="Points, lines, or polygons to cut.")],
+    overlay_path: Annotated[str, Field(description="Polygon mask. The part of each feature inside it is removed.")],
+    output_path: Annotated[str, Field(description="Absolute output path ending in .gpkg, .geojson, or .json.")],
+) -> EraseResult:
+    """Remove the part of each feature that falls inside a polygon mask.
+
+    When to use: wards with a water body cut out, or stops that are not inside
+    a station polygon. ``qgis_clip`` keeps the inside. This keeps the outside.
+    A feature that misses the mask is written whole. Overlay polygons are
+    unioned and transformed into the input CRS. A union or a transform that
+    fails writes nothing. The output CRS is the input
+    CRS. The open project is unchanged. Full mode only. No Processing.
+
+    Returns: ``EraseResult`` with ``n_input``, ``n_overlay`` and ``n_output``.
+
+    Chains into: ``qgis_render_map``, ``qgis_spatial_join``.
+    """
+    from qgis_mcp_workflows.errors import EraseEmptyError, ExecutorError, LayerNotFoundError
+    from qgis_mcp_workflows.executors import get_executor
+
+    abs_path = user_abs(path)
+    abs_overlay = user_abs(overlay_path)
+    abs_out = _geometry_output("qgis_erase", output_path)
+    params = {"path": abs_path, "overlay_path": abs_overlay, "output_path": abs_out}
+    try:
+        result = get_executor().dispatch("erase", params, timeout=300)
+    except ExecutorError as err:
+        _plugin_too_old(err, "qgis_erase")
+        if "ERASE_EMPTY" in err.message:
+            raise EraseEmptyError(err.message) from err
+        if "ERASE_GEOMETRY" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step="pass a point, line, or polygon path and a polygon overlay_path, then retry qgis_erase",
+            ) from err
+        if "ERASE_MASK" in err.message or "ERASE_CRS" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step=(
+                    "call qgis_layer_inspect on both paths and compare crs and extent, "
+                    "then retry qgis_erase"
+                ),
+            ) from err
+        if "LAYER_NOT_FOUND" in err.message:
+            raise LayerNotFoundError(_layer_named_in(err.message, abs_path, abs_overlay)) from err
+        raise
+    return EraseResult(
+        output_path=user_abs(result["output_path"]),
+        n_input=int(result.get("n_input") or 0),
+        n_overlay=int(result.get("n_overlay") or 0),
+        n_output=int(result.get("n_output") or 0),
+    )
 
 
 def _require_grid_plan(extent, cell_m):
@@ -5103,15 +5666,17 @@ def qgis_recipe(
 
 
 def qgis_eval(
-    code: Annotated[str, Field(description="PyQGIS source to execute. Try qgis_expression for a column or filter, and qgis_recipe for a named recipe.")],
+    code: Annotated[str, Field(description="PyQGIS source to execute. Try qgis_expression, qgis_recipe, qgis_field_summary, qgis_attribute_join, qgis_sample_raster, qgis_nearest, or qgis_erase first.")],
     return_vars: Annotated[list[str] | None, Field(description="Local variable names to capture from the executed scope and return JSON-serialized.")] = None,
 ) -> EvalResult:
     """Execute arbitrary PyQGIS. Escape hatch — try qgis_expression first.
 
     When to use: a calculated column or a feature filter is qgis_expression,
     not this tool. A reproject, centroids, exploding parts, points from
-    longitude and latitude, or an extent polygon is qgis_recipe. Use
-    qgis_eval only when no workflow tool fits — an unusual processing
+    longitude and latitude, or an extent polygon is qgis_recipe. A field
+    summary, a key join, a raster sample, the nearest feature, or an erase
+    is the tool of that name. Use qgis_eval only when no workflow tool fits —
+    an unusual processing
     algorithm, a custom symbology that ``qgis_style_*`` can't express, or
     interactive debugging. For routine work (load, style, render, export,
     batch, deck) use the dedicated tools. There is no Python sandbox.

@@ -541,3 +541,67 @@ class PythonEvalDisabledError(QgisMcpWorkflowsError):
             f"Next: call qgis_expression or qgis_recipe, or {fix} and retry qgis_eval."
         )
         self.reason = reason
+
+
+class AttributeJoinEmptyError(QgisMcpWorkflowsError):
+    """An attribute join matched zero target keys."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Keys are compared as text, and a whole number matches with or without a trailing .0. "
+            f"A leading zero stays, so 013101 is not 13101. "
+            f"Next: call qgis_field_summary on both fields, or qgis_layer_inspect, and retry "
+            f"qgis_attribute_join with the key fields that share values."
+        )
+        self.detail = detail
+
+
+class SampleRasterEmptyError(QgisMcpWorkflowsError):
+    """No point fell on a raster value."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Likely the points and the raster do not overlap, or the band is nodata. "
+            f"Next: call qgis_layer_inspect on both paths and compare crs and extent, "
+            f"then retry qgis_sample_raster."
+        )
+        self.detail = detail
+
+
+class NearestEmptyError(QgisMcpWorkflowsError):
+    """No target feature found a join feature within the distance."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Distance is metres. A geographic layer is measured in a projected CRS. "
+            f"Next: call qgis_layer_inspect on both paths, raise or drop max_distance_m, "
+            f"then retry qgis_nearest."
+        )
+        self.detail = detail
+
+
+class NearestCrsError(QgisMcpWorkflowsError):
+    """No projected CRS could be chosen, so nearest distance cannot be metres."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Next: call qgis_layer_inspect and check the target crs. "
+            f"A layer with no CRS cannot be measured in metres."
+        )
+        self.detail = detail
+
+
+class EraseEmptyError(QgisMcpWorkflowsError):
+    """Subtracting the overlay left no features."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Next: call qgis_layer_inspect on both paths and compare crs, extent, and geometry_type, "
+            f"then retry qgis_erase."
+        )
+        self.detail = detail

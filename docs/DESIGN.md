@@ -1,6 +1,6 @@
 # qgis-mcp-workflows — Design Doc
 
-Status: **v1.26.0**, 2026-11-18
+Status: **v1.29.0**, 2026-12-17
 Owner: North
 Upstream: forked from `nkarasiak/qgis-mcp` @ v0.2.1
 
@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **37 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **42 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -110,7 +110,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (37 workflow + 1 escape hatch)
+## 4. Tool surface (42 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -124,7 +124,7 @@ Liveness check against the active executor (plugin socket or headless subprocess
 
 Plugin-side health checks plus `enrich_diagnose` (server vs plugin version match) and a `config_file` check: `ok` with `{path, present}`, or `error` with `{path, error, hint, effect}` when `config.toml` exists but cannot be read or parsed (§2), which also turns `healthy` into `degraded`. Always registered. Call this after an update, when a tool looks missing, or when `qgis_eval` is refused unexpectedly.
 
-### Inspection & Loading (4)
+### Inspection & Loading (5)
 
 #### `qgis_layer_inspect(path: str) → LayerInfo`
 
@@ -204,9 +204,29 @@ ProjectSnapshot = {
 
 `max_layers` is 1 to 500 and `max_fields` 0 to 500; other values raise `InvalidArgumentError`. A source keeps no password, user, key, token or query string and is cut at 200 characters. An older plugin without `project_snapshot` gets an error that names the restart.
 
-### Analysis (8)
+#### `qgis_field_summary(path: str, field: str) → FieldSummaryResult`
 
-GitHub analogue: nkarasiak `spatial_join` / `zonal_statistics` / `get_unique_values`. Wrapped as atomic workflows (load + compute + write + cleanup). No Processing toolbox. `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_voronoi` and `qgis_make_grid` write a polygon or line file another tool can join. They do not call Processing. `qgis_make_grid` is a metre fishnet for cells that are not an existing zone layer. `assets/zones_mesh_l3.gpkg` stays the JIS L3 mesh from `scripts/build_gufm_zones.py`.
+Summarize one field on a vector file or CSV (v1.29). Upstream `get_field_statistics` needs a layer id already in the project. This reads the file and does not add it to the project. The handler does not touch `iface`.
+
+A field QGIS marks numeric, or a text field whose non-null values are all numbers, returns `kind="numeric"`: `count`, `n_null`, `minimum`, `maximum`, `sum`, `mean`, and population `stdev` (divide by `count`, the same aggregate QGIS calls `stdev`). An all-null column is numeric with `count` 0. Blank text counts as null. Any non-numeric value returns `kind="text"`: `distinct_count` and up to 50 `distinct_values` in first-seen order. `distinct_capped` is true when the distinct count stopped at 10,000, and `distinct_count` is then that cap. A text field with more than 200,000 features is refused. When the layer does not know its feature count (a CSV often reports none), the scan counts and stops at 200,000 instead of reading the file to the end. Full mode only.
+
+```python
+FieldSummaryResult = {
+    "path": str, "field": str, "kind": "numeric" | "text",
+    "geometry_type": str, "crs": str,
+    "n_features": int, "n_null": int, "count": int,
+    "minimum": float | None, "maximum": float | None,
+    "sum": float | None, "mean": float | None, "stdev": float | None,
+    "distinct_count": int | None, "distinct_values": list[str] | None,
+    "distinct_capped": bool,
+}
+```
+
+Chains into: `qgis_style_graduated`, `qgis_attribute_join`, `qgis_render_choropleth`.
+
+### Analysis (13)
+
+GitHub analogue: nkarasiak `spatial_join` / `zonal_statistics` / `get_unique_values` / `add_table_join` / `sample_raster_values`. Wrapped as atomic workflows (load + compute + write + cleanup). No Processing toolbox. `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, `qgis_voronoi` and `qgis_make_grid` write a polygon or line file another tool can join. They do not call Processing. `qgis_make_grid` is a metre fishnet for cells that are not an existing zone layer. `assets/zones_mesh_l3.gpkg` stays the JIS L3 mesh from `scripts/build_gufm_zones.py`. `qgis_attribute_join` writes a key join. `qgis_sample_raster` writes a raster value onto each point. `qgis_nearest` copies the nearest feature and its distance in metres. `qgis_erase` keeps the outside of a polygon mask; `qgis_clip` keeps the inside.
 
 #### `qgis_spatial_join(target_path: str, join_path: str, output_path: str, predicate: str = "intersects", method: str = "one_to_one", join_fields: list[str] | None = None, prefix: str = "", keep_unmatched: bool = True) → SpatialJoinResult`
 
@@ -396,6 +416,65 @@ MeshCellsResult = {
 ```
 
 Chains into: `qgis_compose_panels`, `qgis_render_choropleth`, `qgis_clip`, `qgis_aggregate_to_zones`.
+
+#### `qgis_attribute_join(target_path: str, join_path: str, output_path: str, target_field: str, join_field: str, join_fields: list[str] | None = None, prefix: str = "", keep_unmatched: bool = True) → AttributeJoinResult`
+
+Write a key join (v1.29). Upstream `add_table_join` attaches a table inside the open project and writes no file. This copies table attributes onto point, line, or polygon features and writes GeoPackage or GeoJSON. `join_path` may be a CSV or a vector layer. The handler does not touch `iface`. The open project is unchanged. Full mode only. No Processing.
+
+Keys are text. `13101`, `13101.0`, and `"13101.0"` match, because a trailing `.0` is dropped. A leading zero is part of the key: `013101` does not match `13101`, and `011002` does not match `11002` or `11002.0`. A CSV that the OGR driver cannot open is read as delimited text with type detection off, so `013101` stays text. The path is escaped, so a `?` in the file name cannot add delimited-text options. A boolean is `true` or `false`, not `1`. Blank text and non-finite numbers do not match. The first table row for a key wins; later rows increment `n_duplicate_keys`. `join_fields` omitted copies every table field, including the key. A name already on the target gets a `_j` suffix, then `_j2`. `keep_unmatched` true (the default) writes unmatched targets with nulls in the new fields. Zero matches raises `AttributeJoinEmptyError` and names sample keys from both sides. A target that is not point, line, or polygon raises `InvalidArgumentError`. The output CRS is the target CRS, including a CRS that has no EPSG code. Output formats match `qgis_buffer`.
+
+```python
+AttributeJoinResult = {
+    "output_path": str,
+    "n_target": int, "n_join": int, "n_matched": int, "n_unmatched": int, "n_output": int,
+    "n_duplicate_keys": int, "joined_fields": list[str],
+    "target_field": str, "join_field": str,
+}
+```
+
+Chains into: `qgis_render_choropleth`, `qgis_expression`, `qgis_layer_inspect`.
+
+#### `qgis_sample_raster(points_path: str, raster_path: str, output_path: str, band: int = 1, field_name: str = "raster_value") → SampleRasterResult`
+
+Write each point with the raster value under it (v1.29). Upstream `sample_raster_values` returns values for a layer already in the project. This writes a point file. Points are transformed into the raster CRS for the sample and written back in their own CRS. The output layer keeps the point layer's CRS, including a CRS that has no EPSG code. A multipart point uses its first vertex. Nodata and points outside the raster are null and counted in `n_nodata`. A 0 read past the raster edge is not kept. If every point is null, `SampleRasterEmptyError` names both CRS and the band. `band` starts at 1. A name collision on `field_name` becomes `field_name_2`. More than 2,000,000 points is refused. The handler does not touch `iface`. Output formats, project, and full-mode rules match `qgis_buffer`. No Processing.
+
+```python
+SampleRasterResult = {
+    "output_path": str,
+    "n_input": int, "n_with_value": int, "n_nodata": int,
+    "field_name": str, "band": int, "points_crs": str, "raster_crs": str,
+}
+```
+
+Chains into: `qgis_style_categorized`, `qgis_aggregate_to_zones`. `qgis_zonal_stats` remains the polygon summary.
+
+#### `qgis_nearest(target_path: str, join_path: str, output_path: str, max_distance_m: float | None = None, join_fields: list[str] | None = None, prefix: str = "", keep_unmatched: bool = True, distance_field: str = "distance_m") → NearestResult`
+
+Copy the nearest join feature onto each target and store the distance in metres (v1.29). `qgis_spatial_join` tests intersects, contains, within, touches, overlaps, crosses, and equals. It does not pick a nearest feature. Processing `native:joinbynearest` stays out. Distance is 0 when the geometries intersect. Lines and polygons use that geometry distance, not a centroid. A tie keeps the earliest join feature. `max_distance_m` omitted means no limit; `0` keeps only intersections. A geographic target is measured in a UTM zone (EPSG:3995 or EPSG:3031 near the poles), the same choice as `qgis_buffer`, and the file is written in the source CRS, including a CRS that has no EPSG code. `measure_crs` names that CRS. Join features that cannot be transformed into that CRS are not candidates. When every join geometry fails that transform, `NearestCrsError` names both CRS. More than 250,000 target×join pairs is refused before the search. Zero matches raises `NearestEmptyError`. A target CRS that cannot be measured in metres raises `NearestCrsError`. The handler does not touch `iface`. Output formats and full-mode rules match `qgis_buffer`. No Processing.
+
+```python
+NearestResult = {
+    "output_path": str,
+    "n_target": int, "n_join": int, "n_matched": int, "n_unmatched": int, "n_output": int,
+    "distance_field": str, "measure_crs": str, "max_distance_m": float | None,
+    "joined_fields": list[str],
+}
+```
+
+Chains into: `qgis_render_choropleth`, `qgis_expression`.
+
+#### `qgis_erase(path: str, overlay_path: str, output_path: str) → EraseResult`
+
+Remove the part of each feature that falls inside a polygon mask (v1.29). `qgis_clip` keeps the inside. This keeps the outside. Upstream does this only as a Processing algorithm, which stays out. The overlay must be polygons. The input may be points, lines, or polygons. Overlay polygons are unioned and transformed into the input CRS. A feature that misses the mask is written whole, with its attributes. A feature the mask splits stays one feature. A point inside the mask is dropped. A line left over from a polygon difference is dropped, not written as a polygon. The output CRS is the input CRS. An overlay that cannot be transformed, or whose polygons cannot be unioned, raises `InvalidArgumentError` and writes nothing. An overlay with no geometry subtracts nothing. Zero features left raises `EraseEmptyError`. `n_input` and `n_overlay` are counts of the features read, including when the layer does not report a feature count. A non-polygon overlay, or an input that is not point, line, or polygon, raises `InvalidArgumentError` and names both geometry types and both CRS. The handler does not touch `iface`. Output formats and full-mode rules match `qgis_buffer`. No Processing.
+
+```python
+EraseResult = {
+    "output_path": str,
+    "n_input": int, "n_overlay": int, "n_output": int,
+}
+```
+
+Chains into: `qgis_render_map`, `qgis_spatial_join`, `qgis_aggregate_to_zones`.
 
 ### Styling (2)
 
@@ -1030,7 +1109,7 @@ Every typed error derives from `QgisMcpWorkflowsError`, which subclasses the SDK
 - 3D view. Not on the roadmap.
 - Map server / WMS / WFS. Not on the roadmap.
 
-If a v1 user needs any of these, the answer is: install upstream alongside, or write the call inside `qgis_eval`. A calculated column or a feature filter is `qgis_expression`, not `qgis_eval`. A reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon is `qgis_recipe`, not `qgis_eval`. A buffer, dissolve, study-area clip, or Voronoi polygon file is `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, or `qgis_voronoi`, not a Processing algorithm. A metre fishnet is `qgis_make_grid`, not Processing `native:creategrid`. Network isochrones stay out. JIS L3 regeneration stays `scripts/build_gufm_zones.py`. There is no Python sandbox.
+If a v1 user needs any of these, the answer is: install upstream alongside, or write the call inside `qgis_eval`. A calculated column or a feature filter is `qgis_expression`, not `qgis_eval`. A reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon is `qgis_recipe`, not `qgis_eval`. A buffer, dissolve, study-area clip, erase, or Voronoi polygon file is `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, or `qgis_voronoi`, not a Processing algorithm. A metre fishnet is `qgis_make_grid`, not Processing `native:creategrid`. A field summary of a file is `qgis_field_summary`, not `get_field_statistics` on a layer id. A key join written to a file is `qgis_attribute_join`, not a project table join. A raster value on each point is `qgis_sample_raster`. The nearest feature, with distance in metres, is `qgis_nearest`. Network isochrones stay out. A raster calculator, virtual-layer SQL, saving the project, raster hillshade, QML styles, and canvas identify stay out. JIS L3 regeneration stays `scripts/build_gufm_zones.py`. There is no Python sandbox.
 
 ---
 
@@ -1092,6 +1171,8 @@ If a v1 user needs any of these, the answer is: install upstream alongside, or w
 - `qgis_mesh_cells` writes one exact JIS X 0410 cell per level-3 or level-4 code in a CSV column, on EPSG:6668, with the code text as key. Its twin decoder `jismesh.py` is pinned to PFLOW `spatial_bin` and GUFM `mobility.vocab`.
 - `qgis_compose_panels` gains `scale="log"`, `boundary_paths` and `map_crs`, for PFLOW's BigData 2026 sim-vs-GPS 500 m figure.
 - The real figure needs a PFLOW script that writes the share CSV; that is a separate task.
+
+**v1.29 — file summaries, key joins, raster samples, nearest, erase.** ✅ `qgis_field_summary` reads min/max/mean or distinct values from a file. `qgis_attribute_join` writes a CSV or table onto polygons by key. `qgis_sample_raster` writes a raster band onto each point. `qgis_nearest` copies the nearest feature and the distance in metres. `qgis_erase` keeps the outside of a polygon mask. Upstream's project table join, in-project field statistics, and in-project raster sample are these workflows. Full mode only. No Processing. Omitted arguments on tools that already existed are unchanged.
 
 ---
 
