@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import subprocess
+import struct
 import sys
 import tomllib
 from pathlib import Path
@@ -91,6 +91,8 @@ def test_install_plugin_replaces_stale_symlink(install_mod, tmp_path):
 
     install_mod.install_plugin("default")
     # After install, the target should exist and point at the real PLUGIN_SRC.
+    # The previous target directory is not deleted by following the link.
+    assert other_src.is_dir()
     final = target_dir / "qgis_mcp_workflows_plugin"
     assert final.exists()
     if final.is_symlink():
@@ -473,99 +475,87 @@ def test_uninstall_removes_a_windows_junction_not_the_tree(install_mod, monkeypa
     assert (install_mod.PLUGIN_SRC / "metadata.txt").is_file()
 
 
-def _command_after_cmd_c(cmdline: str) -> str:
-    """What ``cmd /c`` executes, including its quote stripping.
-
-    If the text after ``/c`` starts with a quote and there are more than two
-    quotes, cmd drops the first quote and the last quote. A backslash is not
-    an escape. ``mklink /J \\"C:\\dir\\"`` therefore becomes the path
-    ``\\C:\\dir\\``.
-    """
-    rest = cmdline.split(" /c ", 1)[1]
-    if not rest.startswith('"') or rest.count('"') <= 2:
-        return rest
-    body = rest[1:]
-    last = body.rfind('"')
-    return body[:last] + body[last + 1 :]
-
-
-def _cmd_argv(command: str) -> list[str]:
-    """Split a cmd command line. A quote toggles quoting; ``\\`` stays literal."""
-    args: list[str] = []
-    buf: list[str] = []
-    quoted = False
-    for char in command:
-        if char == '"':
-            quoted = not quoted
-            continue
-        if char == " " and not quoted:
-            if buf:
-                args.append("".join(buf))
-                buf = []
-            continue
-        buf.append(char)
-    if buf:
-        args.append("".join(buf))
-    return args
+def test_junction_reparse_keeps_metacharacters_out_of_a_shell(install_mod):
+    """``&`` and ``%`` must be path characters, not a ``cmd`` command line."""
+    source = r"C:\src\100%done\plugin & notes"
+    data = install_mod._junction_reparse_data(source)
+    tag, data_len, reserved, subst_off, subst_len, print_off, print_len = struct.unpack_from(
+        "<IHHHHHH", data
+    )
+    assert tag == 0xA0000003
+    assert reserved == 0
+    assert subst_off == 0
+    assert len(data) == 8 + data_len
+    body = data[16:]
+    substitute = body[subst_off : subst_off + subst_len].decode("utf-16le")
+    printed = body[print_off : print_off + print_len].decode("utf-16le")
+    assert substitute == "\\??\\C:\\src\\100%done\\plugin & notes"
+    assert printed == r"C:\src\100%done\plugin & notes"
+    assert body[subst_len : subst_len + 2] == b"\x00\x00"
+    assert b"cmd" not in data
+    assert b"mklink" not in data
 
 
-def test_windows_junction_command_survives_cmd_quoting(install_mod, monkeypatch):
-    """``mklink`` paths must still be the real paths after list2cmdline and cmd /c.
+def test_junction_reparse_uses_the_unc_nt_prefix(install_mod):
+    data = install_mod._junction_reparse_data(r"\\server\share\qgis plugin")
+    _, _, _, _, subst_len, print_off, print_len = struct.unpack_from("<IHHHHHH", data)
+    body = data[16:]
+    substitute = body[:subst_len].decode("utf-16le")
+    printed = body[print_off : print_off + print_len].decode("utf-16le")
+    assert substitute == "\\??\\UNC\\server\\share\\qgis plugin"
+    assert printed == r"\\server\share\qgis plugin"
 
-    One pre-quoted string, ``mklink /J "link" "target"``, is escaped again by
-    list2cmdline. cmd then strips the outer quotes and leaves ``\\C:\\...\\``.
-    """
-    link = Path(r"C:\Users\me\AppData\Roaming\QGIS\QGIS3\profiles\default\python\plugins\qgis_mcp_workflows_plugin")
-    source = Path(r"C:\Users\me\Documents\qgis mcp north\qgis_mcp_workflows_plugin")
-    captured: list[list[str]] = []
 
-    def fake_run(cmd, **kwargs):
-        captured.append([str(part) for part in cmd])
+def test_windows_junction_does_not_invoke_cmd(install_mod, monkeypatch):
+    link = Path(r"C:\Users\me&co\plugins\qgis_mcp_workflows_plugin")
+    source = Path(r"C:\src\100%done\plugin")
+    seen: dict[str, str] = {}
 
-        class R:
-            returncode = 0
-            stdout = "Junction created"
-            stderr = ""
+    monkeypatch.setattr(install_mod.os, "mkdir", lambda _path: None)
+    monkeypatch.setattr(install_mod, "_is_dir_link", lambda _path: True)
+    monkeypatch.setattr(install_mod, "_points_at", lambda _path, _source: True)
+    monkeypatch.setattr(
+        install_mod.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cmd must not run")),
+    )
 
-        return R()
+    def fake_set(link_text, source_text):
+        seen["link"] = link_text
+        seen["source"] = source_text
 
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
-    monkeypatch.setattr(install_mod, "_is_dir_link", lambda path: path == link)
+    monkeypatch.setattr(install_mod, "_set_junction_reparse", fake_set)
     install_mod._windows_junction(link, source)
+    assert seen["link"] == str(link)
+    assert seen["source"] == str(source)
+    assert "100%done" in install_mod._junction_reparse_data(seen["source"]).decode(
+        "utf-16le", errors="ignore"
+    )
 
-    cmdline = subprocess.list2cmdline(captured[0])
-    parsed = _cmd_argv(_command_after_cmd_c(cmdline))
-    assert parsed[0].lower() == "mklink"
-    assert parsed[1:] == ["/J", str(link), str(source)]
 
-
-def test_windows_symlink_denial_uses_mklink_junction(install_mod, monkeypatch):
+def test_windows_symlink_denial_uses_a_junction(install_mod, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
         Path,
         "symlink_to",
         lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(1314, "privilege")),
     )
-    monkeypatch.setattr(install_mod.os, "system", lambda _cmd: 1)
-    seen: list = []
+    seen: list[tuple[str, str]] = []
 
-    def fake_run(cmd, **kwargs):
-        seen.append(list(cmd))
-        os.symlink(cmd[-1], cmd[-2], target_is_directory=True)
+    def fake_set(link, source):
+        seen.append((link, source))
+        os.rmdir(link)
+        os.symlink(source, link, target_is_directory=True)
 
-        class R:
-            returncode = 0
-            stdout = "Junction created"
-            stderr = ""
-
-        return R()
-
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod, "_set_junction_reparse", fake_set)
+    monkeypatch.setattr(
+        install_mod.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("cmd must not run")),
+    )
     target = install_mod.install_plugin("default")
-    assert seen[0][:5] == ["cmd", "/d", "/c", "mklink", "/J"]
-    parsed = _cmd_argv(_command_after_cmd_c(subprocess.list2cmdline(seen[0])))
-    assert parsed[0].lower() == "mklink"
-    assert Path(parsed[2]).resolve() == install_mod.PLUGIN_SRC.resolve()
+    assert seen
+    assert Path(seen[0][1]).resolve() == install_mod.PLUGIN_SRC.resolve()
     assert target.is_symlink()
     assert target.resolve() == install_mod.PLUGIN_SRC.resolve()
 
@@ -577,20 +567,110 @@ def test_windows_junction_failure_is_not_reported_as_linked(install_mod, monkeyp
         "symlink_to",
         lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(1314, "privilege")),
     )
-    monkeypatch.setattr(install_mod.os, "system", lambda _cmd: 1)
 
-    def fake_run(cmd, **kwargs):
-        class R:
-            returncode = 1
-            stdout = ""
-            stderr = "The system cannot find the path specified."
+    def fake_set(_link, _source):
+        raise OSError(3, "The system cannot find the path specified.")
 
-        return R()
-
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod, "_set_junction_reparse", fake_set)
     with pytest.raises(SystemExit, match="junction"):
         install_mod.install_plugin("default")
     assert "Linked:" not in capsys.readouterr().out
+
+
+def test_second_install_accepts_extended_length_readlink(install_mod, monkeypatch, capsys):
+    """``os.readlink`` on Windows keeps ``\\\\?\\``. That must still count as ours.
+
+    ``Path.resolve`` leaves a prefix that was already on the input, so a string
+    compare against ``C:\\...`` fails and the second install removes the link.
+    """
+    monkeypatch.setattr(sys, "platform", "win32")
+    windows_plugin = r"C:\src\qgis\qgis_mcp_workflows_plugin"
+    monkeypatch.setattr(install_mod, "PLUGIN_SRC", Path(windows_plugin))
+    target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
+    target.parent.mkdir(parents=True)
+    target.mkdir()
+    _as_windows_junction(monkeypatch, install_mod, target)
+    _refuse_rmtree(monkeypatch, install_mod)
+    monkeypatch.setattr(
+        install_mod.os.path,
+        "samefile",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("simulated")),
+    )
+    monkeypatch.setattr(install_mod.os, "readlink", lambda _path: "\\\\?\\" + windows_plugin)
+
+    def rmdir(path):
+        raise AssertionError(f"should keep the junction: {path}")
+
+    monkeypatch.setattr(install_mod.os, "rmdir", rmdir)
+    install_mod.install_plugin("default")
+    assert "already linked" in capsys.readouterr().out
+
+
+def test_nt_prefix_and_case_still_match_the_plugin(install_mod, monkeypatch):
+    windows_plugin = r"C:\SRC\Qgis\qgis_mcp_workflows_plugin"
+    monkeypatch.setattr(install_mod, "PLUGIN_SRC", Path(r"c:\src\qgis\qgis_mcp_workflows_plugin"))
+    monkeypatch.setattr(
+        install_mod.os.path,
+        "samefile",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("simulated")),
+    )
+    monkeypatch.setattr(install_mod.os, "readlink", lambda _path: "\\??\\" + windows_plugin)
+    assert install_mod._same_install(Path(r"C:\Users\me\plugins\qgis_mcp_workflows_plugin"))
+
+
+def test_junction_to_another_directory_is_unlinked_not_followed(install_mod, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_text("keep")
+    target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(outside, target_is_directory=True)
+    _as_windows_junction(monkeypatch, install_mod, target)
+    _refuse_rmtree(monkeypatch, install_mod)
+
+    def rmdir(path):
+        Path(path).unlink()
+
+    monkeypatch.setattr(install_mod.os, "rmdir", rmdir)
+    install_mod.install_plugin("default")
+    # The junction mock hides lstat, so os.path.islink is not the check.
+    # readlink is the OS target: the outside directory stays, the link moves.
+    assert marker.is_file()
+    assert os.readlink(target) == str(install_mod.PLUGIN_SRC)
+
+
+@pytest.mark.parametrize("profile", ["../evil", r"..\..\Windows", "C:/Windows", "", ".."])
+def test_profile_cannot_escape_the_qgis_tree(install_mod, profile):
+    with pytest.raises(SystemExit, match="folder name"):
+        install_mod.install_plugin(profile)
+
+
+def test_absolute_profile_is_refused(install_mod, tmp_path):
+    outside = tmp_path / "outside-profile"
+    with pytest.raises(SystemExit, match="folder name"):
+        install_mod.install_plugin(str(outside))
+    assert not outside.exists()
+
+
+def test_gui_config_does_not_pin_uv_from_the_current_directory(install_mod, monkeypatch, tmp_path):
+    cwd = tmp_path / "repo"
+    real_bin = tmp_path / "bin"
+    cwd.mkdir()
+    real_bin.mkdir()
+    planted = cwd / "uv"
+    planted.write_text("#!/bin/sh\n")
+    planted.chmod(0o755)
+    real_uv = real_bin / "uv"
+    real_uv.write_text("#!/bin/sh\n")
+    real_uv.chmod(0o755)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(cwd), str(real_bin))))
+    assert install_mod._tool_command("uv", portable=False) == str(real_uv)
+
+    monkeypatch.setenv("PATH", str(cwd))
+    assert install_mod._tool_command("uv", portable=False) == "uv"
 
 
 def test_gui_client_config_uses_absolute_uv(install_mod, monkeypatch):

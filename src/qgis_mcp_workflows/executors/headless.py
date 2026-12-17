@@ -16,13 +16,16 @@ Launcher detection (in priority order):
        ``C:\\OSGeo4W\\bin\\python-qgis-ltr.bat``, then
        ``%ProgramFiles%\\QGIS *\\bin\\python-qgis*.bat`` (``ProgramFiles`` is
        usually ``C:\\Program Files``; a Windows install on another drive is
-       not). Several matches: the highest version number, not text order
-       (``3.40.14`` before ``3.40.9``).
-    3. macOS: the Python bundled inside QGIS.app. ``QGIS-LTR.app``, then
-       ``QGIS.app``, then any ``QGIS*.app``, each under ``/Applications`` and
-       then ``~/Applications``. QGIS 3 resolves to ``Contents/MacOS/bin/python3``;
-       QGIS 4 bundles last, via their ``Contents/MacOS/python`` wrapper.
-       Several matches: the highest version (``4.10`` before ``4.2``).
+       not). A relative or glob-wildcard ``ProgramFiles`` is ignored. Several
+       matches: the highest dotted version, not text order
+       (``3.40.14`` before ``3.40.9``). A date with no dots
+       (``QGIS-nightly-20261217``) is not a version.
+    3. macOS: the Python bundled inside QGIS.app. QGIS 3 is
+       ``Contents/MacOS/bin/python3``: ``QGIS-LTR.app``, then ``QGIS.app``,
+       then any ``QGIS*.app``. QGIS 4 is last, via ``Contents/MacOS/python``,
+       in the same name order. Each name is looked up under ``/Applications``
+       and ``~/Applications`` together, so a newer build in either folder wins;
+       the same unversioned name prefers ``/Applications``.
        Homebrew's ``/opt/homebrew/bin/python3`` is *not* used: it has no PyQGIS.
     4. Linux: assume ``sys.executable`` already has PyQGIS importable
        (apt/conda installs usually do).
@@ -54,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import ntpath
 import os
 import platform
 import re
@@ -92,16 +96,19 @@ class HeadlessExecutor:
         r"C:\OSGeo4W64\bin\python-qgis.bat",
     )
     # macOS: QGIS ships its own Python inside the .app bundle. Order matters —
-    # LTR first (the version this project targets), then current, then any,
-    # and /Applications before ~/Applications within one name. QGIS 4 bundles
-    # (vcpkg builds) have no bin/python3; their ``python`` is a wrapper that
-    # sets PYTHONHOME before exec'ing the raw python3.12, which cannot find
-    # its stdlib on its own. Never resolve (or realpath) past the wrapper:
-    # it locates the bundle from its own $0.
+    # QGIS 3 before QGIS 4, and within each, LTR, then QGIS.app, then any
+    # other name. /Applications and ~/Applications are compared together for
+    # one suffix: a higher version wins wherever it sits; equal versions
+    # prefer /Applications. QGIS 4 bundles (vcpkg builds) have no bin/python3;
+    # their ``python`` is a wrapper that sets PYTHONHOME before exec'ing the
+    # raw python3.12, which cannot find its stdlib on its own. Never resolve
+    # (or realpath) past the wrapper: it locates the bundle from its own $0.
     _MACOS_LAUNCHER_SUFFIXES: ClassVar[tuple[str, ...]] = (
         "QGIS-LTR.app/Contents/MacOS/bin/python3",
         "QGIS.app/Contents/MacOS/bin/python3",
         "QGIS*.app/Contents/MacOS/bin/python3",
+        "QGIS-LTR.app/Contents/MacOS/python",
+        "QGIS.app/Contents/MacOS/python",
         "QGIS*.app/Contents/MacOS/python",
     )
 
@@ -147,9 +154,14 @@ class HeadlessExecutor:
                 f"or {root}\\QGIS *"
             )
         if platform.system() == "Darwin":
-            for pattern in _macos_launcher_globs(cls._MACOS_LAUNCHER_SUFFIXES):
-                # Exact paths hit the first two suffixes; the third globs.
-                matches = glob.glob(pattern)
+            roots = ("/Applications", os.path.expanduser("~/Applications"))
+            for suffix in cls._MACOS_LAUNCHER_SUFFIXES:
+                # Both folders for this suffix, then the highest version.
+                # Returning on the first folder hid a newer ~/Applications
+                # build behind an older /Applications one.
+                matches: list[str] = []
+                for root in roots:
+                    matches.extend(glob.glob(f"{glob.escape(root)}/{suffix}"))
                 if matches:
                     return _newest_launcher(matches)
             raise HeadlessUnavailableError(
@@ -460,7 +472,10 @@ class HeadlessExecutor:
             self.shutdown()
 
 
-_VERSION_NUMBERS = re.compile(r"\d+")
+# At least two numeric pieces. ``20261217`` alone is a date, not a version,
+# and ``QGIS-LTR`` has none. The last such run in the name is the version
+# (``QGIS-final-4_4_0-20261217`` is 4.4.0, not the date).
+_VERSION_PARTS = re.compile(r"\d+(?:[._]\d+)+")
 
 
 def _split_path(path: str) -> tuple[str, str]:
@@ -490,12 +505,31 @@ def _qgis_install_name(path: str) -> str:
     return _split_path(path)[1]
 
 
+def _version_key(name: str) -> tuple[int, ...]:
+    """``(3, 40, 14)`` from ``QGIS 3.40.14`` or ``QGIS-final-4_10_0.app``."""
+    found = _VERSION_PARTS.findall(name)
+    if not found:
+        return ()
+    return tuple(int(part) for part in re.split(r"[._]", found[-1]))
+
+
+def _in_user_applications(path: str) -> bool:
+    root = os.path.expanduser("~/Applications").replace("\\", "/").rstrip("/")
+    normalized = path.replace("\\", "/")
+    return normalized == root or normalized.startswith(root + "/")
+
+
 def _newest_launcher(matches: list[str]) -> str:
-    """Highest QGIS version. Text order picks ``3.40.9`` over ``3.40.14``."""
+    """Highest QGIS version. Text order picks ``3.40.9`` over ``3.40.14``.
+
+    Equal versions prefer ``/Applications`` over ``~/Applications``. A higher
+    version in the user folder still wins.
+    """
 
     def key(path: str) -> tuple:
-        numbers = tuple(int(n) for n in _VERSION_NUMBERS.findall(_qgis_install_name(path)))
-        return (numbers, path)
+        numbers = _version_key(_qgis_install_name(path))
+        system = 0 if _in_user_applications(path) else 1
+        return (numbers, system, path)
 
     return max(matches, key=key)
 
@@ -503,7 +537,12 @@ def _newest_launcher(matches: list[str]) -> str:
 def _windows_program_files() -> str:
     # Windows environment lookup is case-insensitive. The block usually stores
     # this as ProgramFiles; the uppercase spelling is the documented name.
-    return os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+    # A relative value, or one with a glob metacharacter, would search outside
+    # Program Files and then execute that python-qgis.bat.
+    raw = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+    if not ntpath.isabs(raw) or any(ch in raw for ch in '*?[\r\n'):
+        return r"C:\Program Files"
+    return raw
 
 
 def _windows_launcher_globs() -> tuple[str, ...]:
@@ -512,15 +551,6 @@ def _windows_launcher_globs() -> tuple[str, ...]:
         root + r"\QGIS *\bin\python-qgis-ltr.bat",
         root + r"\QGIS *\bin\python-qgis.bat",
     )
-
-
-def _macos_launcher_globs(suffixes: tuple[str, ...]) -> tuple[str, ...]:
-    roots = ("/Applications", os.path.expanduser("~/Applications"))
-    patterns = []
-    for suffix in suffixes:
-        for root in roots:
-            patterns.append(f"{glob.escape(root)}/{suffix}")
-    return tuple(patterns)
 
 
 def _bundle_contents_dir(launcher: str) -> str | None:
