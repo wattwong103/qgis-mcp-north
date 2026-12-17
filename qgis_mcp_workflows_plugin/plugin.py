@@ -5732,16 +5732,26 @@ class QgisMCPServer(QObject):
         return geom
 
     def _same_type_parts(self, geom, geom_type):
-        """Drop collection pieces that are not the input geometry type."""
+        """Drop pieces that are not the input geometry type.
+
+        A polygon difference can leave a bare line. That line is not a
+        collection, so it used to be written into a polygon layer.
+        """
         if geom is None or geom.isEmpty():
             return None
         try:
             flat = QgsWkbTypes.flatType(geom.wkbType())
         except Exception:
-            return geom
+            flat = None
         collection = getattr(QgsWkbTypes, "GeometryCollection", None)
-        if collection is None or flat != collection:
-            return geom
+        is_collection = collection is not None and flat == collection
+        if not is_collection:
+            try:
+                if geom.type() == geom_type:
+                    return geom
+            except Exception:
+                return geom
+            return None
         try:
             pieces = geom.asGeometryCollection()
         except Exception:
@@ -5790,6 +5800,27 @@ class QgisMCPServer(QObject):
         provider.addAttributes(layer.fields().toList())
         mem.updateFields()
         return mem
+
+    def _memory_fields(self, source, name, wkb, fields):
+        """Memory layer in ``source``'s CRS, including a CRS that has no authid."""
+        crs = source.crs()
+        auth = ""
+        try:
+            auth = crs.authid() or ""
+        except Exception:
+            auth = ""
+        out = QgsVectorLayer("%s?crs=%s" % (wkb, auth or "EPSG:4326"), name, "memory")
+        if not out.isValid():
+            raise Exception("WRITE_FAILED: could not create memory layer %s" % name)
+        if crs is not None and crs.isValid():
+            try:
+                out.setCrs(crs)
+            except Exception:
+                pass
+        provider = out.dataProvider()
+        provider.addAttributes(fields.toList())
+        out.updateFields()
+        return out
 
     def _write_features(self, layer, features, output_path):
         if features:
@@ -5942,14 +5973,7 @@ class QgisMCPServer(QObject):
             copied.setName(out_name)
             out_fields.append(copied)
         wkb = QgsWkbTypes.displayString(target.wkbType()) or "Point"
-        out = QgsVectorLayer(
-            "%s?crs=%s" % (wkb, target.crs().authid() or "EPSG:4326"),
-            "attribute_join",
-            "memory",
-        )
-        provider = out.dataProvider()
-        provider.addAttributes(out_fields.toList())
-        out.updateFields()
+        out = self._memory_fields(target, "attribute_join", wkb, out_fields)
         written = []
         for feat, row in zip(target_feats, rows):
             if row is None and not keep_unmatched:
@@ -5993,14 +6017,25 @@ class QgisMCPServer(QObject):
             return sampled, True
         return None, False
 
-    def _raster_sample(self, provider, point, band, nodata):
+    def _raster_sample(self, provider, point, band, nodata, extent=None):
+        from .tableops import raster_sample_action
+
         xy = point if isinstance(point, QgsPointXY) else QgsPointXY(point)
+        inside = True
+        if extent is not None:
+            try:
+                inside = bool(extent.contains(xy))
+            except Exception:
+                inside = False
         value, ok = None, False
         try:
             value, ok = self._split_sample(provider.sample(xy, int(band)))
         except Exception:
             ok = False
-        if not ok:
+        action = raster_sample_action(bool(ok) and value is not None, inside)
+        if action == "null":
+            return None
+        if action == "identify":
             try:
                 from qgis.core import QgsRaster
 
@@ -6112,7 +6147,7 @@ class QgisMCPServer(QObject):
                         except Exception:
                             xy = None
             if xy is not None:
-                value = self._raster_sample(provider, xy, band_no, nodata)
+                value = self._raster_sample(provider, xy, band_no, nodata, raster.extent())
             if value is not None:
                 n_with += 1
             feature = QgsFeature(out.fields())
@@ -6188,6 +6223,7 @@ class QgisMCPServer(QObject):
             nearest_empty_detail,
             nearest_geometry_detail,
             nearest_too_many_detail,
+            nearest_transform_detail,
             pairs_exceed,
             pick_nearest,
         )
@@ -6218,23 +6254,33 @@ class QgisMCPServer(QObject):
 
         join_feats = []
         join_geoms = []
+        n_join = 0
+        n_unmeasured = 0
         j_xform = _xform(join)
         for feat in join.getFeatures():
-            moved = self._to_measure(feat.geometry(), j_xform)
+            n_join += 1
+            geom = feat.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            moved = self._to_measure(geom, j_xform)
             if moved is None:
+                n_unmeasured += 1
                 continue
             join_feats.append(feat)
             join_geoms.append(moved)
         try:
-            n_target = int(target.featureCount())
+            n_target_known = int(target.featureCount())
         except Exception:
-            n_target = -1
-        n_join = int(join.featureCount())
+            n_target_known = -1
         cap = None if max_distance_m is None or max_distance_m == "" else float(max_distance_m)
+        if n_unmeasured and not join_geoms:
+            raise Exception(nearest_transform_detail(n_unmeasured, j_crs, measure_crs))
         if not join_geoms:
-            raise Exception(nearest_empty_detail(n_target, n_join, t_crs, j_crs, cap))
-        if pairs_exceed(n_target, len(join_geoms)):
-            raise Exception(nearest_too_many_detail(n_target, len(join_geoms)))
+            if n_target_known < 0:
+                n_target_known = sum(1 for _ in target.getFeatures())
+            raise Exception(nearest_empty_detail(n_target_known, n_join, t_crs, j_crs, cap))
+        if n_target_known >= 0 and pairs_exceed(n_target_known, len(join_geoms)):
+            raise Exception(nearest_too_many_detail(n_target_known, len(join_geoms)))
         join_names = [item.name() for item in join.fields()]
         target_names = [item.name() for item in target.fields()]
         copy_names, out_names = self._copy_plan(join, join_names, join_fields, target_names, prefix)
@@ -6248,25 +6294,26 @@ class QgisMCPServer(QObject):
             out_fields.append(copied)
         out_fields.append(QgsField(dist_name, QVariant.Double))
         wkb = QgsWkbTypes.displayString(target.wkbType()) or "Point"
-        out = QgsVectorLayer(
-            "%s?crs=%s" % (wkb, target.crs().authid() or "EPSG:4326"),
-            "nearest",
-            "memory",
-        )
-        provider = out.dataProvider()
-        provider.addAttributes(out_fields.toList())
-        out.updateFields()
+        out = self._memory_fields(target, "nearest", wkb, out_fields)
         t_xform = _xform(target)
         factor = float(metres_per_unit)
         written = []
         n_matched = 0
         seen = 0
+        n_target_geom = 0
+        n_target_bad = 0
         n_join_geom = len(join_geoms)
         for feat in target.getFeatures():
             seen += 1
             if pairs_exceed(seen, n_join_geom):
                 raise Exception(nearest_too_many_detail(seen, n_join_geom))
-            moved = self._to_measure(feat.geometry(), t_xform)
+            geom = feat.geometry()
+            has_geom = geom is not None and not geom.isEmpty()
+            if has_geom:
+                n_target_geom += 1
+            moved = self._to_measure(geom, t_xform)
+            if has_geom and moved is None:
+                n_target_bad += 1
             dists = []
             if moved is None:
                 dists = [None] * len(join_geoms)
@@ -6297,6 +6344,8 @@ class QgisMCPServer(QObject):
                 feature.setGeometry(QgsGeometry(geom))
             written.append(feature)
         if n_matched == 0:
+            if n_target_geom and n_target_bad == n_target_geom:
+                raise Exception(nearest_transform_detail(n_target_bad, t_crs, measure_crs))
             raise Exception(nearest_empty_detail(seen, n_join, t_crs, j_crs, cap))
         path_written = self._write_features(out, written, output_path)
         return {
@@ -6318,7 +6367,13 @@ class QgisMCPServer(QObject):
         A feature that misses the overlay is kept whole. Does not touch iface.
         """
         from .geometry import clip_roles_ok
-        from .tableops import erase_empty_detail, erase_geometry_detail
+        from .tableops import (
+            erase_crs_detail,
+            erase_empty_detail,
+            erase_geometry_detail,
+            erase_keeps_all,
+            erase_mask_detail,
+        )
 
         src = self._load_vector(path, "_erase_in")
         overlay = self._load_vector(overlay_path, "_erase_overlay")
@@ -6335,16 +6390,21 @@ class QgisMCPServer(QObject):
             same_crs = False
         overlay_work = overlay
         if not same_crs:
-            overlay_work = self._memory_copy(overlay, "_erase_overlay_reproj", dest_crs=src.crs())
+            try:
+                overlay_work = self._memory_copy(overlay, "_erase_overlay_reproj", dest_crs=src.crs())
+            except Exception:
+                raise Exception(erase_crs_detail(over_crs, src_crs)) from None
         parts = []
+        n_overlay = 0
         for feat in overlay_work.getFeatures():
+            n_overlay += 1
             geom = feat.geometry()
             if geom is None or geom.isEmpty():
                 continue
             parts.append(QgsGeometry(geom))
-        n_input = int(src.featureCount())
-        n_overlay = int(overlay.featureCount())
         mask = self._union_geometries(parts)
+        if mask is None and not erase_keeps_all(len(parts)):
+            raise Exception(erase_mask_detail(len(parts), over_crs))
         if src_geom == "line":
             fallback = "MultiLineString"
         elif src_geom == "point":
@@ -6353,8 +6413,10 @@ class QgisMCPServer(QObject):
             fallback = "MultiPolygon"
         out = self._geometry_memory(src, "erased", self._multi_wkb(src, fallback))
         written = []
+        n_input = 0
         geom_type = src.geometryType()
         for feat in src.getFeatures():
+            n_input += 1
             geom = feat.geometry()
             if geom is None or geom.isEmpty():
                 continue

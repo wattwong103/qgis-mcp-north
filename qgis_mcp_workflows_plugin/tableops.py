@@ -9,6 +9,7 @@ the plugin in a projected CRS.
 import math
 import os
 import re
+from urllib.parse import quote
 
 PAIR_LIMIT = 250000
 SAMPLE_LIMIT = 2000000
@@ -19,13 +20,18 @@ _INTEGER_TEXT = re.compile(r"^[+-]?\d+$")
 
 
 def delimited_csv_uri(absolute_path):
-    """Delimited-text URI for a CSV. Windows ``C:\\...`` and macOS ``/Users/...``."""
+    """Delimited-text URI for a CSV. Windows ``C:\\...`` and macOS ``/Users/...``.
+
+    Spaces and ``?`` are escaped, so a path cannot add provider options.
+    ``detectTypes`` stays off: a code such as ``013101`` must stay text.
+    Numeric text is still summarized and joined by the text rules.
+    """
     normalized = os.fspath(absolute_path).replace("\\", "/")
-    if len(normalized) >= 2 and normalized[1] == ":":
-        body = normalized
-    else:
-        body = normalized.lstrip("/")
-    return "file:///" + body + "?delimiter=,&detectTypes=yes&geomType=none"
+    options = "?delimiter=,&detectTypes=no&geomType=none"
+    if normalized.startswith("//"):
+        return "file:" + quote(normalized, safe="/:") + options
+    body = normalized if len(normalized) >= 2 and normalized[1] == ":" else normalized.lstrip("/")
+    return "file:///" + quote(body, safe="/:") + options
 
 
 def join_key(value):
@@ -229,6 +235,8 @@ def summarize_values(values, limit=SUMMARY_LIST_LIMIT):
         n += 1
         if n > limit:
             raise SummaryTooMany(n)
+        if isinstance(value, str) and value.strip() == "":
+            value = None
         rows.append(value)
         if value is None:
             n_null += 1
@@ -324,9 +332,12 @@ def attr_join_geometry_detail(geom, crs):
 
 def nearest_empty_detail(n_target, n_join, target_crs, join_crs, max_distance):
     cap = "no max_distance_m" if max_distance is None else "max_distance_m=%s" % max_distance
-    return (
-        "NEAREST_EMPTY: 0 of %s target features (%s) found a join feature among %s (%s); %s."
-        % (n_target, target_crs, n_join, join_crs, cap)
+    return "NEAREST_EMPTY: 0 of %s target features (%s) found a join feature among %s (%s); %s." % (
+        n_target,
+        target_crs,
+        n_join,
+        join_crs,
+        cap,
     )
 
 
@@ -337,23 +348,31 @@ def nearest_crs_detail(crs):
 def nearest_geometry_detail(target_geom, target_crs, join_geom, join_crs):
     return (
         "NEAREST_GEOMETRY: target and join must be point, line, or polygon. "
-        "target is %s (%s); join is %s (%s)."
-        % (target_geom, target_crs, join_geom, join_crs)
+        "target is %s (%s); join is %s (%s)." % (target_geom, target_crs, join_geom, join_crs)
+    )
+
+
+def nearest_transform_detail(n, join_crs, measure_crs):
+    return "NEAREST_CRS: %s join features (%s) could not be measured in %s." % (
+        n,
+        join_crs,
+        measure_crs,
     )
 
 
 def nearest_too_many_detail(n_target, n_join):
     return (
         "NEAREST_TOO_MANY: %s target features x %s join features is over %s. "
-        "Clip one layer first."
-        % (n_target, n_join, PAIR_LIMIT)
+        "Clip one layer first." % (n_target, n_join, PAIR_LIMIT)
     )
 
 
 def sample_empty_detail(n_input, points_crs, raster_crs, band):
-    return (
-        "SAMPLE_EMPTY: 0 of %s points (%s) hit a value on band %s of the raster (%s)."
-        % (n_input, points_crs, band, raster_crs)
+    return "SAMPLE_EMPTY: 0 of %s points (%s) hit a value on band %s of the raster (%s)." % (
+        n_input,
+        points_crs,
+        band,
+        raster_crs,
     )
 
 
@@ -366,14 +385,49 @@ def sample_band_detail(band, n_bands, raster_crs):
 
 
 def sample_too_many_detail(n):
-    return "SAMPLE_TOO_MANY: %s points. Filter with qgis_expression, then retry qgis_sample_raster." % n
+    return (
+        "SAMPLE_TOO_MANY: %s points. Filter with qgis_expression, then retry qgis_sample_raster."
+        % n
+    )
+
+
+def raster_sample_action(sample_ok, inside_extent):
+    """``value``, ``identify``, or ``null`` for one point.
+
+    A point outside the raster is null. ``sample()`` can report success with
+    a 0 past the edge, and ``identify()`` can do the same when the band has
+    no nodata. Inside the extent, a failed ``sample()`` may use ``identify()``.
+    """
+    if not inside_extent:
+        return "null"
+    if sample_ok:
+        return "value"
+    return "identify"
 
 
 def erase_empty_detail(n_input, input_geom, input_crs, n_overlay, overlay_crs):
     return (
         "ERASE_EMPTY: 0 of %s input features (%s, %s) remained after subtracting "
-        "%s overlay polygons (%s)."
-        % (n_input, input_geom, input_crs, n_overlay, overlay_crs)
+        "%s overlay polygons (%s)." % (n_input, input_geom, input_crs, n_overlay, overlay_crs)
+    )
+
+
+def erase_keeps_all(n_parts):
+    """An empty overlay subtracts nothing. A failed union of real parts does not."""
+    return isinstance(n_parts, int) and not isinstance(n_parts, bool) and n_parts <= 0
+
+
+def erase_mask_detail(n_parts, crs):
+    return "ERASE_MASK: %s overlay polygons (%s) could not be unioned, so nothing was written." % (
+        n_parts,
+        crs,
+    )
+
+
+def erase_crs_detail(overlay_crs, input_crs):
+    return "ERASE_CRS: overlay CRS %s could not be transformed into input CRS %s." % (
+        overlay_crs,
+        input_crs,
     )
 
 
@@ -392,6 +446,5 @@ def field_missing_detail(field, names):
 def field_too_many_detail(n):
     return (
         "FIELD_SUMMARY_TOO_MANY: %s features and the field is not numeric. "
-        "A text summary stops at %s features."
-        % (n, SUMMARY_LIST_LIMIT)
+        "A text summary stops at %s features." % (n, SUMMARY_LIST_LIMIT)
     )

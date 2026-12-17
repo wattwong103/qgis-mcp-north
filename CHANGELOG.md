@@ -32,6 +32,16 @@ already existed dispatch the same body as before.
   `.0` still matches (`13101`, `13101.0`, `"13101.0"`).
 - `qgis_field_summary` stops a text field at 200,000 values when the layer
   does not know its feature count, instead of loading the whole CSV.
+- A blank cell in a text field counts as null, so a column of numbers with
+  empty cells stays a numeric summary.
+- A missing field name on `qgis_field_summary`, `qgis_attribute_join`, and
+  `qgis_nearest` reports that field and the names that exist.
+- A CSV path with a space or a `?` cannot change the delimited-text options,
+  and type detection stays off so a leading zero in a key survives.
+- `qgis_attribute_join` and `qgis_nearest` write the source CRS even when it
+  has no EPSG code. A raster value past the raster edge stays null.
+  `qgis_erase` writes nothing when the overlay cannot be transformed or
+  unioned, and it does not keep a line left over from a polygon.
 
 ## v1.28.1 — 2026-12-17 — Mac and Windows launcher and install
 

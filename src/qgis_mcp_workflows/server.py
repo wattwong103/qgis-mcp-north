@@ -1300,6 +1300,40 @@ def _layer_named_in(message: str, *paths: str) -> str:
     return paths[0]
 
 
+def _plugin_name_list(text: str) -> list[str]:
+    """Names from a plugin ``Available: ['a', 'b']`` fragment."""
+    body = text.strip()
+    if body.startswith("["):
+        end = body.find("]")
+        if end >= 0:
+            body = body[1:end]
+    names: list[str] = []
+    for part in body.split(","):
+        name = part.strip().strip("'\"")
+        if name:
+            names.append(name)
+    return names
+
+
+def _plugin_field_not_found(message: str, fallback: str):
+    """The plugin names the missing field and the fields that do exist."""
+    from qgis_mcp_workflows.errors import FieldNotFoundError
+
+    field = fallback
+    available: list[str] = []
+    _head, sep, tail = message.partition("FIELD_NOT_FOUND:")
+    if sep:
+        before, marker, after = tail.partition("Available:")
+        raw = before.strip()
+        if raw.endswith("."):
+            raw = raw[:-1].rstrip()
+        if raw:
+            field = raw
+        if marker:
+            available = _plugin_name_list(after)
+    return FieldNotFoundError(field, available)
+
+
 def _plugin_too_old(err, tool: str):
     """Re-raise when the running plugin has no handler for a 1.29 command."""
     from qgis_mcp_workflows.errors import ExecutorError
@@ -1669,7 +1703,7 @@ def qgis_field_summary(
     the layer into the project. Upstream ``get_field_statistics`` needs a layer
     id already in QGIS. This reads the file. A numeric field (or a text field
     whose values are all numbers) returns ``kind="numeric"`` with population
-    ``stdev``. Any other text returns ``kind="text"`` with up to 50 distinct
+    ``stdev``. Blank text counts as null. Any other text returns ``kind="text"`` with up to 50 distinct
     values. ``distinct_capped`` means the distinct count stopped at 10,000.
     A text field with more than 200,000 features is refused. When the file
     does not report a feature count, the scan counts and stops at that cap.
@@ -1679,7 +1713,7 @@ def qgis_field_summary(
 
     Chains into: ``qgis_style_graduated``, ``qgis_attribute_join``.
     """
-    from qgis_mcp_workflows.errors import ExecutorError, FieldNotFoundError, LayerNotFoundError
+    from qgis_mcp_workflows.errors import ExecutorError, LayerNotFoundError
     from qgis_mcp_workflows.executors import get_executor
 
     column = _require_field(field, "field", "qgis_field_summary")
@@ -1691,7 +1725,7 @@ def qgis_field_summary(
     except ExecutorError as err:
         _plugin_too_old(err, "qgis_field_summary")
         if "FIELD_NOT_FOUND" in err.message:
-            raise FieldNotFoundError(column, []) from err
+            raise _plugin_field_not_found(err.message, column) from err
         if "LAYER_NOT_FOUND" in err.message:
             raise LayerNotFoundError(abs_path) from err
         if "FIELD_SUMMARY_TOO_MANY" in err.message:
@@ -1767,7 +1801,6 @@ def qgis_attribute_join(
     from qgis_mcp_workflows.errors import (
         AttributeJoinEmptyError,
         ExecutorError,
-        FieldNotFoundError,
         LayerNotFoundError,
     )
     from qgis_mcp_workflows.executors import get_executor
@@ -1811,7 +1844,7 @@ def qgis_attribute_join(
                 next_step="pass a point, line, or polygon target_path, then retry qgis_attribute_join",
             ) from err
         if "FIELD_NOT_FOUND" in err.message:
-            raise FieldNotFoundError(target_key, []) from err
+            raise _plugin_field_not_found(err.message, target_key) from err
         if "LAYER_NOT_FOUND" in err.message:
             raise LayerNotFoundError(_layer_named_in(err.message, abs_target, abs_join)) from err
         raise
@@ -1859,7 +1892,8 @@ def qgis_sample_raster(
     the project. This writes a point file and leaves the project unchanged.
     Points are transformed into the raster CRS for the sample and written
     back in their own CRS. Nodata and points outside the raster are null and
-    counted in ``n_nodata``. If every point is null, the call fails and names
+    counted in ``n_nodata``. A value read past the raster edge is not kept.
+    If every point is null, the call fails and names
     both CRS. Full mode only. No Processing.
 
     Returns: ``SampleRasterResult`` with ``n_with_value`` and ``field_name``.
@@ -1966,7 +2000,6 @@ def qgis_nearest(
     """
     from qgis_mcp_workflows.errors import (
         ExecutorError,
-        FieldNotFoundError,
         LayerNotFoundError,
         NearestCrsError,
         NearestEmptyError,
@@ -2028,7 +2061,7 @@ def qgis_nearest(
                 next_step="call qgis_layer_inspect on both paths, then retry qgis_nearest",
             ) from err
         if "FIELD_NOT_FOUND" in err.message:
-            raise FieldNotFoundError(columns[0] if columns else "?", []) from err
+            raise _plugin_field_not_found(err.message, columns[0] if columns else "?") from err
         if "LAYER_NOT_FOUND" in err.message:
             raise LayerNotFoundError(_layer_named_in(err.message, abs_target, abs_join)) from err
         raise
@@ -2069,7 +2102,8 @@ def qgis_erase(
     When to use: wards with a water body cut out, or stops that are not inside
     a station polygon. ``qgis_clip`` keeps the inside. This keeps the outside.
     A feature that misses the mask is written whole. Overlay polygons are
-    unioned and transformed into the input CRS. The output CRS is the input
+    unioned and transformed into the input CRS. A union or a transform that
+    fails writes nothing. The output CRS is the input
     CRS. The open project is unchanged. Full mode only. No Processing.
 
     Returns: ``EraseResult`` with ``n_input``, ``n_overlay`` and ``n_output``.
@@ -2093,6 +2127,14 @@ def qgis_erase(
             raise InvalidArgumentError(
                 err.message,
                 next_step="pass a point, line, or polygon path and a polygon overlay_path, then retry qgis_erase",
+            ) from err
+        if "ERASE_MASK" in err.message or "ERASE_CRS" in err.message:
+            raise InvalidArgumentError(
+                err.message,
+                next_step=(
+                    "call qgis_layer_inspect on both paths and compare crs and extent, "
+                    "then retry qgis_erase"
+                ),
             ) from err
         if "LAYER_NOT_FOUND" in err.message:
             raise LayerNotFoundError(_layer_named_in(err.message, abs_path, abs_overlay)) from err

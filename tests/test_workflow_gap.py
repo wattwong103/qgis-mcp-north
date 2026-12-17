@@ -7,6 +7,7 @@ part of this file. A call that omits an optional argument does not send it.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -70,10 +71,12 @@ def test_field_summary_refuses_a_blank_field(fake_executor):
 
 def test_field_summary_maps_plugin_errors(fake_executor):
     fake_executor.responses["field_summary"] = _fail(
-        "field_summary", "FIELD_NOT_FOUND: trips. Available: []"
+        "field_summary", "FIELD_NOT_FOUND: trips. Available: ['zone_id', 'name']"
     )
-    with pytest.raises(FieldNotFoundError):
+    with pytest.raises(FieldNotFoundError, match="zone_id") as caught:
         qgis_field_summary(path="/tmp/wards.gpkg", field="trips")
+    assert "name" in str(caught.value)
+    assert "trips" in str(caught.value)
     fake_executor.responses["field_summary"] = _fail(
         "field_summary", "Unknown command type: field_summary"
     )
@@ -153,6 +156,21 @@ def test_attribute_join_empty_and_bad_output(fake_executor, tmp_path):
             join_field="code",
             join_fields=[],
         )
+    fake_executor.responses["attribute_join"] = _fail(
+        "attribute_join",
+        "FIELD_NOT_FOUND: n_persons. Available: ['zone_id', 'code']",
+    )
+    with pytest.raises(FieldNotFoundError, match="n_persons") as caught:
+        qgis_attribute_join(
+            target_path="/tmp/wards.gpkg",
+            join_path="/tmp/counts.csv",
+            output_path=str(tmp_path / "out.gpkg"),
+            target_field="zone_id",
+            join_field="code",
+        )
+    text = str(caught.value)
+    assert "zone_id" in text and "code" in text
+    assert "Field 'zone_id' not found" not in text
 
 
 def test_sample_raster_sends_band_and_maps_empty(fake_executor, tmp_path):
@@ -178,7 +196,8 @@ def test_sample_raster_sends_band_and_maps_empty(fake_executor, tmp_path):
     assert params["field_name"] == "lulc"
     assert result.n_nodata == 1
     fake_executor.responses["sample_raster"] = _fail(
-        "sample_raster", "SAMPLE_EMPTY: 0 of 5 points (EPSG:4326) hit a value on band 1 of the raster (EPSG:3857)."
+        "sample_raster",
+        "SAMPLE_EMPTY: 0 of 5 points (EPSG:4326) hit a value on band 1 of the raster (EPSG:3857).",
     )
     with pytest.raises(SampleRasterEmptyError, match="EPSG:3857"):
         qgis_sample_raster(
@@ -233,7 +252,9 @@ def test_nearest_omits_max_distance_until_set(fake_executor, tmp_path):
 
 def test_nearest_maps_crs_empty_and_missing_layer(fake_executor, tmp_path):
     out = str(tmp_path / "nearest.gpkg")
-    fake_executor.responses["nearest"] = _fail("nearest", "NEAREST_CRS: no projected CRS can be chosen for target CRS unknown.")
+    fake_executor.responses["nearest"] = _fail(
+        "nearest", "NEAREST_CRS: no projected CRS can be chosen for target CRS unknown."
+    )
     with pytest.raises(NearestCrsError, match="unknown"):
         qgis_nearest(target_path="/tmp/a.gpkg", join_path="/tmp/b.gpkg", output_path=out)
     fake_executor.responses["nearest"] = _fail("nearest", "NEAREST_EMPTY: 0 of 3 target features")
@@ -249,6 +270,17 @@ def test_nearest_maps_crs_empty_and_missing_layer(fake_executor, tmp_path):
             output_path=out,
             max_distance_m=-1,
         )
+    fake_executor.responses["nearest"] = _fail(
+        "nearest", "FIELD_NOT_FOUND: station. Available: ['name', 'code']"
+    )
+    with pytest.raises(FieldNotFoundError, match="station") as caught:
+        qgis_nearest(
+            target_path="/tmp/a.gpkg",
+            join_path="/tmp/b.gpkg",
+            output_path=out,
+            join_fields=["station"],
+        )
+    assert "name" in str(caught.value) and "code" in str(caught.value)
 
 
 def test_erase_dispatches_and_maps_empty(fake_executor, tmp_path):
@@ -259,7 +291,9 @@ def test_erase_dispatches_and_maps_empty(fake_executor, tmp_path):
         "n_overlay": 2,
         "n_output": 7,
     }
-    result = qgis_erase(path="/tmp/wards.gpkg", overlay_path="/tmp/water.gpkg", output_path=str(out))
+    result = qgis_erase(
+        path="/tmp/wards.gpkg", overlay_path="/tmp/water.gpkg", output_path=str(out)
+    )
     command, params = fake_executor.calls[-1]
     assert command == "erase"
     assert set(params) == {"path", "overlay_path", "output_path"}
@@ -267,3 +301,28 @@ def test_erase_dispatches_and_maps_empty(fake_executor, tmp_path):
     fake_executor.responses["erase"] = _fail("erase", "ERASE_EMPTY: 0 of 10 input features")
     with pytest.raises(EraseEmptyError, match="geometry_type"):
         qgis_erase(path="/tmp/wards.gpkg", overlay_path="/tmp/water.gpkg", output_path=str(out))
+    fake_executor.responses["erase"] = _fail(
+        "erase",
+        "ERASE_MASK: 2 overlay polygons (EPSG:4326) could not be unioned, so nothing was written.",
+    )
+    with pytest.raises(InvalidArgumentError, match="unioned"):
+        qgis_erase(path="/tmp/wards.gpkg", overlay_path="/tmp/water.gpkg", output_path=str(out))
+    fake_executor.responses["erase"] = _fail(
+        "erase", "ERASE_CRS: overlay CRS EPSG:4326 could not be transformed into input CRS unknown."
+    )
+    with pytest.raises(InvalidArgumentError, match="unknown"):
+        qgis_erase(path="/tmp/wards.gpkg", overlay_path="/tmp/water.gpkg", output_path=str(out))
+
+
+def test_plugin_applies_the_crs_raster_and_erase_decisions():
+    """The pure decisions are what the plugin handlers call. No QGIS."""
+    source = (
+        Path(__file__).resolve().parents[1] / "qgis_mcp_workflows_plugin" / "plugin.py"
+    ).read_text(encoding="utf-8")
+    assert "def _memory_fields" in source
+    assert 'self._memory_fields(target, "attribute_join"' in source
+    assert 'self._memory_fields(target, "nearest"' in source
+    assert "out.setCrs(crs)" in source
+    assert "raster_sample_action" in source
+    assert "erase_keeps_all" in source
+    assert "erase_mask_detail" in source

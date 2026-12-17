@@ -14,11 +14,15 @@ from qgis_mcp_workflows_plugin.tableops import (
     as_number,
     attr_join_empty_detail,
     delimited_csv_uri,
+    erase_crs_detail,
+    erase_keeps_all,
+    erase_mask_detail,
     join_key,
     joined_names,
     match_keys,
     pairs_exceed,
     pick_nearest,
+    raster_sample_action,
     sample_keys,
     summarize_numeric,
     summarize_values,
@@ -28,9 +32,25 @@ from qgis_mcp_workflows_plugin.tableops import (
 
 def test_csv_uri_accepts_windows_and_macos_paths():
     windows = delimited_csv_uri(r"C:\Users\me\zones.csv")
-    assert windows == "file:///C:/Users/me/zones.csv?delimiter=,&detectTypes=yes&geomType=none"
+    assert windows == "file:///C:/Users/me/zones.csv?delimiter=,&detectTypes=no&geomType=none"
     mac = delimited_csv_uri("/Users/me/zones.csv")
-    assert mac == "file:///Users/me/zones.csv?delimiter=,&detectTypes=yes&geomType=none"
+    assert mac == "file:///Users/me/zones.csv?delimiter=,&detectTypes=no&geomType=none"
+    spaced = delimited_csv_uri(r"C:\Users\me\My Documents\zones.csv")
+    assert spaced == (
+        "file:///C:/Users/me/My%20Documents/zones.csv?delimiter=,&detectTypes=no&geomType=none"
+    )
+    unc = delimited_csv_uri(r"\\server\share\zones.csv")
+    assert unc == "file://server/share/zones.csv?delimiter=,&detectTypes=no&geomType=none"
+
+
+def test_csv_uri_cannot_smuggle_delimited_text_options():
+    """A `?` in the path must not become provider options such as wktField."""
+    sneaky = delimited_csv_uri("/tmp/zones.csv?delimiter=;&wktField=geom#frag")
+    path, query = sneaky.split("?", 1)
+    assert path.startswith("file:///tmp/zones.csv%3F")
+    assert query == "delimiter=,&detectTypes=no&geomType=none"
+    assert "wktField" not in query
+    assert "delimiter=;" not in query
 
 
 def test_join_key_matches_whole_numbers_and_refuses_blanks():
@@ -105,6 +125,16 @@ def test_numeric_summary_uses_population_stdev_and_text_is_distinct():
     numbers = summarize_values(["12.5", "7"])
     assert numbers["kind"] == "numeric"
     assert numbers["sum"] == 19.5
+    blanks = summarize_values([1, "", "  ", 3])
+    assert blanks["kind"] == "numeric"
+    assert blanks["n_null"] == 2
+    assert blanks["count"] == 2
+    assert blanks["sum"] == 4
+    blank_text = summarize_values(["", "a"])
+    assert blank_text["kind"] == "text"
+    assert blank_text["n_null"] == 1
+    assert blank_text["distinct_values"] == ["a"]
+    assert blank_text["count"] == 1
     assert summarize_values([None, None])["count"] == 0
     assert as_number(True) is None
     streamed = summarize_numeric(["4", None, "6"])
@@ -148,3 +178,18 @@ def test_nearest_tie_and_max_distance():
     detail = attr_join_empty_detail(2, 3, "zone_id", "code", ["13101"], ["13102"])
     assert detail.startswith("ATTR_JOIN_EMPTY:")
     assert "13101" in detail and "13102" in detail
+
+
+def test_blank_overlay_keeps_features_and_a_failed_union_does_not():
+    assert erase_keeps_all(0) is True
+    assert erase_keeps_all(3) is False
+    assert erase_keeps_all(True) is False
+    assert erase_mask_detail(2, "EPSG:4326").startswith("ERASE_MASK:")
+    assert "EPSG:6677" in erase_crs_detail("EPSG:4326", "EPSG:6677")
+
+
+def test_raster_sample_outside_the_extent_is_null():
+    assert raster_sample_action(True, True) == "value"
+    assert raster_sample_action(False, True) == "identify"
+    assert raster_sample_action(True, False) == "null"
+    assert raster_sample_action(False, False) == "null"
