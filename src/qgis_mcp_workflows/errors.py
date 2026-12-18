@@ -605,3 +605,80 @@ class EraseEmptyError(QgisMcpWorkflowsError):
             f"then retry qgis_erase."
         )
         self.detail = detail
+
+
+class TrajectoryLinesTooManyError(QgisMcpWorkflowsError):
+    """A trajectory CSV passed the point cap, so the rest of the file was not read."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"This writer keeps every point unless sample_rate is below 1, and it does not "
+            f"load the rest of the file. qgis_render_trajectory still draws the PNG and may downsample. "
+            f"Next: pass sample_rate below 1, then retry qgis_trajectory_lines."
+        )
+        self.detail = detail
+
+
+class TrajectoryLinesEmptyError(QgisMcpWorkflowsError):
+    """A trajectory CSV produced no line."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"A line needs two points that share a trip id. "
+            f"Next: check lon, lat, datetime, and trip_id, then retry qgis_trajectory_lines."
+        )
+        self.detail = detail
+
+
+class LengthCrsError(QgisMcpWorkflowsError):
+    """No projected CRS could be chosen, so line length cannot be metres."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Length is metres. A geographic line is measured in a UTM zone "
+            f"(or EPSG:3995 / EPSG:3031 near the poles) and the polygons are written "
+            f"in their own CRS, the same rule as qgis_buffer. "
+            f"Next: call qgis_layer_inspect and check the line layer crs, then retry qgis_length_in_zones."
+        )
+        self.detail = detail
+
+
+class LengthEmptyError(QgisMcpWorkflowsError):
+    """No line had a positive length inside any polygon."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"A crossing line is split, and only the metres inside the polygon are summed. "
+            f"Next: call qgis_layer_inspect on both paths and compare crs and extent, "
+            f"then retry qgis_length_in_zones."
+        )
+        self.detail = detail
+
+
+class AreaCrsError(QgisMcpWorkflowsError):
+    """No projected CRS could be chosen, so polygon area cannot be square metres."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Area is square metres. A geographic layer is measured in a projected CRS "
+            f"and written in the source CRS. qgis_expression still evaluates area in layer units. "
+            f"Next: call qgis_layer_inspect and check crs, then retry qgis_polygon_area."
+        )
+        self.detail = detail
+
+
+class AreaEmptyError(QgisMcpWorkflowsError):
+    """No polygon had a measurable area."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"{detail} "
+            f"Next: call qgis_layer_inspect and check n_features and geometry_type, "
+            f"then retry qgis_polygon_area."
+        )
+        self.detail = detail

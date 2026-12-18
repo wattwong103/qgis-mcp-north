@@ -1,6 +1,6 @@
 # qgis-mcp-workflows — Design Doc
 
-Status: **v1.29.0**, 2026-12-17
+Status: **v1.30.0**, 2026-12-18
 Owner: North
 Upstream: forked from `nkarasiak/qgis-mcp` @ v0.2.1
 
@@ -12,7 +12,7 @@ This document is the spec. Implementation follows. If a tool's signature, respon
 
 Three problems with upstream that the fork solves:
 
-**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **42 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
+**Surface bloat.** Upstream ships 51 tools that mirror the PyQGIS API one-to-one. That's the wrong abstraction layer for an LLM. We cut to **45 workflow tools + 1 escape hatch (`qgis_eval`)**. Every remaining tool encapsulates an end-to-end action a user actually takes (render a choropleth, drop figures into a deck), not a single API call.
 
 **No headless mode.** Upstream requires QGIS Desktop running with the plugin enabled. That's incompatible with scheduled overnight runs, CI, or any automation. We add a **PyQGIS-subprocess transport** alongside the existing plugin transport. Same tools, two backends, selected by config or CLI flag.
 
@@ -110,7 +110,7 @@ Upstream's plugin and server stay untouched. If the user installs both, Claude D
 
 ---
 
-## 4. Tool surface (42 workflow + 1 escape hatch)
+## 4. Tool surface (45 workflow + 1 escape hatch)
 
 For each tool: signature, what it does, response shape, and the typical chain.
 
@@ -224,9 +224,9 @@ FieldSummaryResult = {
 
 Chains into: `qgis_style_graduated`, `qgis_attribute_join`, `qgis_render_choropleth`.
 
-### Analysis (13)
+### Analysis (16)
 
-GitHub analogue: nkarasiak `spatial_join` / `zonal_statistics` / `get_unique_values` / `add_table_join` / `sample_raster_values`. Wrapped as atomic workflows (load + compute + write + cleanup). No Processing toolbox. `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, `qgis_voronoi` and `qgis_make_grid` write a polygon or line file another tool can join. They do not call Processing. `qgis_make_grid` is a metre fishnet for cells that are not an existing zone layer. `assets/zones_mesh_l3.gpkg` stays the JIS L3 mesh from `scripts/build_gufm_zones.py`. `qgis_attribute_join` writes a key join. `qgis_sample_raster` writes a raster value onto each point. `qgis_nearest` copies the nearest feature and its distance in metres. `qgis_erase` keeps the outside of a polygon mask; `qgis_clip` keeps the inside.
+GitHub analogue: nkarasiak `spatial_join` / `zonal_statistics` / `get_unique_values` / `add_table_join` / `sample_raster_values`. Wrapped as atomic workflows (load + compute + write + cleanup). No Processing toolbox. `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, `qgis_voronoi` and `qgis_make_grid` write a polygon or line file another tool can join. They do not call Processing. `qgis_make_grid` is a metre fishnet for cells that are not an existing zone layer. `assets/zones_mesh_l3.gpkg` stays the JIS L3 mesh from `scripts/build_gufm_zones.py`. `qgis_attribute_join` writes a key join. `qgis_sample_raster` writes a raster value onto each point. `qgis_nearest` copies the nearest feature and its distance in metres. `qgis_erase` keeps the outside of a polygon mask; `qgis_clip` keeps the inside. `qgis_trajectory_lines` writes one line per trip from a trajectory CSV. `qgis_length_in_zones` writes metres of line inside each polygon. `qgis_polygon_area` writes square metres on the source CRS. `qgis_aggregate_to_zones` still does not measure length. `$area` in `qgis_expression` stays layer units.
 
 #### `qgis_spatial_join(target_path: str, join_path: str, output_path: str, predicate: str = "intersects", method: str = "one_to_one", join_fields: list[str] | None = None, prefix: str = "", keep_unmatched: bool = True) → SpatialJoinResult`
 
@@ -247,7 +247,7 @@ Chains into: `qgis_render_choropleth`, `qgis_style_categorized`, `qgis_layer_ins
 
 #### `qgis_aggregate_to_zones(target_path: str, join_path: str, output_path: str, statistic: str = "count", value_field: str | None = None, field_name: str | None = None) → AggregateToZonesResult`
 
-Count, sum, or mean every join feature that intersects a target polygon. `qgis_spatial_join` with `method="one_to_one"` copies the first match; this tool uses every match. `target_path` is polygons. `join_path` is points or lines. The predicate is `intersects`: a point on the boundary counts, and a line that crosses several polygons counts once in each. One feature is one count. A line is not measured by its length.
+Count, sum, or mean every join feature that intersects a target polygon. `qgis_spatial_join` with `method="one_to_one"` copies the first match; this tool uses every match. `target_path` is polygons. `join_path` is points or lines. The predicate is `intersects`: a point on the boundary counts, and a line that crosses several polygons counts once in each. One feature is one count. A line is not measured by its length. Metres of line inside each polygon are `qgis_length_in_zones`. This statistic list does not grow a length mode.
 
 `statistic ∈ {count, sum, mean}`. `count` does not read `value_field` (a passed `value_field` is ignored). `sum` and `mean` require `value_field` on the join layer. Nulls, booleans, and values that are not numbers are skipped for `sum` and `mean`; they still count for `count`. A numeric string is read as a number. `sum` of no numbers is 0. `mean` of no numbers is null. A polygon with no match keeps `count` 0 and `sum` 0.
 
@@ -327,7 +327,7 @@ Chains into: `qgis_render_choropleth`, `qgis_spatial_join`, `qgis_layer_inspect`
 
 #### `qgis_clip(path: str, overlay_path: str, output_path: str) → ClipResult`
 
-Cut `path` to the study area in `overlay_path`. The overlay must be polygons. The input may be points, lines or polygons. Overlay polygons are unioned into one mask and transformed into the input CRS before the cut. Each input feature that meets the mask is written once, with its own attributes and the intersection geometry. A feature wholly outside is dropped. A feature the mask splits stays one feature (multipart). The output CRS is the input CRS. Zero features kept raises `ClipEmptyError`. The message names both layers' CRS and geometry types. A non-polygon overlay, or an input that is not point, line or polygon, raises `InvalidArgumentError` and names both geometry types and both CRS. Output formats, project, `iface` and full-mode rules match `qgis_buffer`. No Processing.
+Cut `path` to the study area in `overlay_path`. The overlay must be polygons. The input may be points, lines or polygons. Overlay polygons are unioned into one mask and transformed into the input CRS before the cut. Each input feature that meets the mask is written once, with its own attributes and the intersection geometry. A polygon that only shares a boundary is written as that shared edge. A feature wholly outside is dropped. A feature the mask splits stays one feature (multipart). The output CRS is the input CRS. Zero features kept raises `ClipEmptyError`. The message names both layers' CRS and geometry types. A non-polygon overlay, or an input that is not point, line or polygon, raises `InvalidArgumentError` and names both geometry types and both CRS. Output formats, project, `iface` and full-mode rules match `qgis_buffer`. No Processing.
 
 ```python
 ClipResult = {
@@ -476,6 +476,77 @@ EraseResult = {
 
 Chains into: `qgis_render_map`, `qgis_spatial_join`, `qgis_aggregate_to_zones`.
 
+#### `qgis_trajectory_lines(input_path: str, output_path: str, lon_col: str = "lon", lat_col: str = "lat", time_col: str = "datetime", id_col: str = "trip_id", mode_col: str | None = None, sample_rate: float = 1.0, max_points: int = 2_000_000) → TrajectoryLinesResult`
+
+Write one line per `trip_id` from a PFLOW or GUFM trajectory CSV (v1.30). Column defaults match `qgis_render_trajectory`: `lon`, `lat`, `datetime`, `trip_id`, and an optional mode column. Routed output from `qgis_route_on_network` is the same CSV shape. The PNG tool still draws and discards the lines. This writer does not change that tool's sample rate, `max_points`, heatmap, or movingpandas speed bins, and it does not split a trip when a jump is long.
+
+Points stay in file order inside the trip. A trip with fewer than two points is counted in `n_short` and not written. A row with a blank id, or a longitude or latitude that is not a finite number, is counted in `n_skipped`. `n_points` counts valid points after the stride, including trips too short to write. `mode_col` omitted, the line has no mode field. When it is set, `mode` is that value if every kept point of the trip shares it, and null otherwise (`n_mixed_mode`). `datetime_start` and `datetime_end` are the first and last kept points in file order.
+
+The CSV is streamed as UTF-8. A byte that is not UTF-8, including one after an ASCII header, writes nothing and names the encoding. That is not a `sample_rate` error. `sample_rate` of 1 keeps every row. Below 1, the stride is `round(1/sample_rate)`, the same stride the PNG tool uses, and `downsampled` is true. There is no downsample unless the caller sets `sample_rate` below 1. More than `max_points` kept points raises `TrajectoryLinesTooManyError` and the rest of the file is not read. The default cap is 2,000,000. A higher cap is refused. Zero lines raises `TrajectoryLinesEmptyError`. The output CRS is EPSG:4326. Output is GeoPackage or GeoJSON. A path that is not `.csv` is refused; a GPX still goes to `qgis_render_trajectory` for a PNG. The handler does not touch `iface`. The open project is unchanged. Full mode only. No Processing. Passing `assets/zones_tokyo23.gpkg` or `assets/zones_mesh_l3.gpkg` as `output_path` is refused.
+
+```python
+TrajectoryLinesResult = {
+    "output_path": str,
+    "n_rows": int,
+    "n_points": int,
+    "n_lines": int,
+    "n_skipped": int,
+    "n_short": int,
+    "n_mixed_mode": int,
+    "crs": str,             # "EPSG:4326"
+    "sample_rate": float,
+    "downsampled": bool,
+}
+```
+
+Chains into: `qgis_clip`, `qgis_length_in_zones`, `qgis_compose_layout`. `qgis_render_trajectory` still draws the PNG.
+
+#### `qgis_length_in_zones(zones_path: str, lines_path: str, output_path: str, field_name: str | None = None) → LengthInZonesResult`
+
+Write the polygons with one new field: metres of line that fall inside each polygon (v1.30). `qgis_aggregate_to_zones` counts a line once in every polygon it touches and does not measure length. This is a separate tool so that count stays count. A line that crosses a boundary is split, and only the piece inside the polygon is summed. A line in two overlapping polygons is counted in both. `total_length_m` is the sum of the written field, so that overlap is in the total twice.
+
+`zones_path` is polygons. `lines_path` is lines. A geographic line is measured in a projected CRS and the polygons are written in their own CRS, the same rule as `qgis_buffer`: the UTM zone of the line-extent centroid (EPSG:3995 or EPSG:3031 near the poles), or the line CRS itself when its map units are a known linear unit. `measure_crs` is the CRS the length was measured in. `source_crs` is the polygon CRS written, including a CRS that has no EPSG code. The polygon geometries are not reprojected.
+
+The field is `field_name`, or `length_m` when `field_name` is omitted. A name already on the polygons (compared case-insensitively) becomes `name_2`, `name_3`, and so on. The result's `field_name` is the name written. Every polygon is written. A polygon with no line inside stores 0. `n_with_length` counts polygons whose length is greater than 0. Zero such polygons raises `LengthEmptyError`. The message names both layers' CRS and geometry types. A zones layer that is not polygon, or a lines layer that is not line, raises `InvalidArgumentError` and names both geometry types and both CRS. More than 250,000 features on either layer is refused before the file is written. A line CRS that cannot be measured in metres raises `LengthCrsError`. The handler does not touch `iface`. The open project is unchanged. Output formats and the committed zone assets match `qgis_trajectory_lines`. Full mode only. No Processing.
+
+```python
+LengthInZonesResult = {
+    "output_path": str,
+    "n_zones": int,
+    "n_lines": int,
+    "n_with_length": int,
+    "total_length_m": float,
+    "field_name": str,
+    "measure_crs": str,
+    "source_crs": str,
+}
+```
+
+Chains into: `qgis_render_choropleth(zones_path=output_path, value_field=<field_name>)`, `qgis_compose_panels`.
+
+#### `qgis_polygon_area(path: str, output_path: str, field_name: str | None = None) → PolygonAreaResult`
+
+Write the polygons with one new field, square metres, measured in a projected CRS and stored on the source CRS (v1.30). `scripts/build_gufm_zones.py` writes `assets/zones_tokyo23.gpkg` and the mesh as EPSG:4326, and `$area` in `qgis_expression` is layer units, so square degrees. This tool writes a new file. It does not change `$area`, buffer distances, or those committed assets.
+
+The measurement CRS is the same choice as `qgis_buffer`: a geographic layer uses the UTM zone of its extent centroid (EPSG:3995 or EPSG:3031 near the poles); a projected layer whose map units are a known linear unit is measured in that CRS, and feet become square metres. `measure_crs` names that CRS. `source_crs` is the layer CRS as opened, including a CRS that has no EPSG code. The written geometries are the source geometries.
+
+The field is `field_name`, or `area_m2` when `field_name` is omitted. A name already on the layer becomes `name_2`, `name_3`, and so on. Every feature is written. An empty geometry stores null and is not counted in `n_with_area`. `total_area_m2` sums the measured areas. Zero polygons with an area raises `AreaEmptyError`. A layer that is not polygon raises `InvalidArgumentError` and names the geometry type and the CRS. A layer that cannot be measured in metres raises `AreaCrsError`. More than 250,000 polygons is refused before the file is written. The handler does not touch `iface`. The open project is unchanged. Output formats match `qgis_buffer`. Full mode only. No Processing.
+
+```python
+PolygonAreaResult = {
+    "output_path": str,
+    "n_input": int,
+    "n_output": int,
+    "n_with_area": int,
+    "total_area_m2": float,
+    "field_name": str,
+    "measure_crs": str,
+    "source_crs": str,
+}
+```
+
+Chains into: `qgis_expression` (a rate is a count divided by this field), `qgis_render_choropleth`, `qgis_compose_panels`.
+
 ### Styling (2)
 
 #### `qgis_style_categorized(layer_id: str, field: str, palette: str | None = None, classes: list[str] | None = None, outline_color: str | None = None, outline_width_mm: float | None = None, fill_opacity: float | None = None, colors: list[str] | None = None) → StyleResult`
@@ -575,6 +646,8 @@ TrajectoryResult = RenderResult | {
     "used_movingpandas": bool,
 }
 ```
+
+The lines as a layer are `qgis_trajectory_lines`. This PNG tool is unchanged: it still loads the CSV, downsamples at `max_points`, and does not write the lines.
 
 #### `qgis_render_od_flows(od_csv: str, zones_layer_path: str, output_png: str, origin_col: str = "origin", dest_col: str = "destination", value_col: str = "trip_count", zone_id_field: str = "zone_id", top_n: int | None = None, basemap_paths: list[str] | None = None, width: int = 1600, height: int = 1200, dpi: int = 150, outline_color: str | None = None, outline_width_mm: float | None = None, fill_opacity: float | None = None, label_size_pt: float | None = None, label_font: str | None = None, label_color: str | None = None, label_halo_mm: float | None = None, label_halo_color: str | None = None) → ODFlowResult`
 
@@ -716,7 +789,7 @@ Write a new file from a QGIS expression. `expression` adds `field_name` on a cop
 
 Before any feature is written, the plugin builds each expression on a context that does not load the profile's Python expression functions (`python/expressions`). `referencedFunctions()` must be a subset of `QgsExpression.builtinFunctions()`, and `env` is refused by name even though it is built in (`ExpressionUnsafeError`). The hint says the expression may use fields, geometry, and built-in functions, and that Python stays on `qgis_eval`. A parse error, an unknown field, or an evaluation error (`ExpressionError`) names the QGIS message and the field names on the layer. A filter that keeps nothing raises `ExpressionEmptyError`; the hint says to check the expression with `qgis_layer_inspect`. A `field_name` that is already on the layer is refused.
 
-The new field is numeric when every value is a number or null, boolean when every value is boolean, and text otherwise.
+The new field is numeric when every value is a number or null, boolean when every value is boolean, and text otherwise. `$area` stays the layer's units, including square degrees on EPSG:4326. Square metres on the source CRS is `qgis_polygon_area`.
 
 ```python
 ExpressionResult = {
@@ -1109,7 +1182,7 @@ Every typed error derives from `QgisMcpWorkflowsError`, which subclasses the SDK
 - 3D view. Not on the roadmap.
 - Map server / WMS / WFS. Not on the roadmap.
 
-If a v1 user needs any of these, the answer is: install upstream alongside, or write the call inside `qgis_eval`. A calculated column or a feature filter is `qgis_expression`, not `qgis_eval`. A reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon is `qgis_recipe`, not `qgis_eval`. A buffer, dissolve, study-area clip, erase, or Voronoi polygon file is `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, or `qgis_voronoi`, not a Processing algorithm. A metre fishnet is `qgis_make_grid`, not Processing `native:creategrid`. A field summary of a file is `qgis_field_summary`, not `get_field_statistics` on a layer id. A key join written to a file is `qgis_attribute_join`, not a project table join. A raster value on each point is `qgis_sample_raster`. The nearest feature, with distance in metres, is `qgis_nearest`. Network isochrones stay out. A raster calculator, virtual-layer SQL, saving the project, raster hillshade, QML styles, and canvas identify stay out. JIS L3 regeneration stays `scripts/build_gufm_zones.py`. There is no Python sandbox.
+If a v1 user needs any of these, the answer is: install upstream alongside, or write the call inside `qgis_eval`. A calculated column or a feature filter is `qgis_expression`, not `qgis_eval`. A reproject, centroids, exploding parts, points from longitude and latitude, or an extent polygon is `qgis_recipe`, not `qgis_eval`. A buffer, dissolve, study-area clip, erase, or Voronoi polygon file is `qgis_buffer`, `qgis_dissolve`, `qgis_clip`, `qgis_erase`, or `qgis_voronoi`, not a Processing algorithm. A metre fishnet is `qgis_make_grid`, not Processing `native:creategrid`. A field summary of a file is `qgis_field_summary`, not `get_field_statistics` on a layer id. A key join written to a file is `qgis_attribute_join`, not a project table join. A raster value on each point is `qgis_sample_raster`. The nearest feature, with distance in metres, is `qgis_nearest`. One line per trip from a trajectory CSV is `qgis_trajectory_lines`. Metres of line inside each polygon is `qgis_length_in_zones`. Polygon area in square metres is `qgis_polygon_area`. Network isochrones stay out. A raster calculator, virtual-layer SQL, saving the project, raster hillshade, QML styles, and canvas identify stay out. JIS L3 regeneration stays `scripts/build_gufm_zones.py`. There is no Python sandbox.
 
 ---
 
@@ -1173,6 +1246,8 @@ If a v1 user needs any of these, the answer is: install upstream alongside, or w
 - The real figure needs a PFLOW script that writes the share CSV; that is a separate task.
 
 **v1.29 — file summaries, key joins, raster samples, nearest, erase.** ✅ `qgis_field_summary` reads min/max/mean or distinct values from a file. `qgis_attribute_join` writes a CSV or table onto polygons by key. `qgis_sample_raster` writes a raster band onto each point. `qgis_nearest` copies the nearest feature and the distance in metres. `qgis_erase` keeps the outside of a polygon mask. Upstream's project table join, in-project field statistics, and in-project raster sample are these workflows. Full mode only. No Processing. Omitted arguments on tools that already existed are unchanged.
+
+**v1.30 — trajectory lines, length in zones, area in square metres.** ✅ `qgis_trajectory_lines` writes one line per trip from a trajectory CSV. Column defaults match `qgis_render_trajectory`. The PNG tool is unchanged. `qgis_length_in_zones` writes metres of line inside each polygon. A crossing line is split for the sum. `qgis_aggregate_to_zones` stays count, sum, or mean. `qgis_polygon_area` writes square metres, measured in a projected CRS and stored on the source CRS. `$area` in `qgis_expression` stays layer units. The committed zone assets are not rewritten. Full mode only. No Processing.
 
 ---
 

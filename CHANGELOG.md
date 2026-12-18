@@ -3,6 +3,34 @@
 All notable changes to qgis-mcp-workflows are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## v1.30.0 — 2026-12-18 — trajectory lines, length in zones, area
+
+### Added
+
+- `qgis_trajectory_lines`: one line per trip from a trajectory CSV. Column
+  defaults match `qgis_render_trajectory` (`lon`, `lat`, `datetime`,
+  `trip_id`, optional mode). Points stay in file order. The CSV is streamed
+  and refused past 2,000,000 kept points. `sample_rate` below 1 is the only
+  downsample. `qgis_render_trajectory` still draws the PNG.
+- `qgis_length_in_zones`: metres of line inside each polygon, as one field
+  on the polygons. A geographic line is measured in a projected CRS and the
+  polygons are written in their own CRS. A line that crosses a boundary is
+  split for the sum. `qgis_aggregate_to_zones` stays count, sum, or mean.
+- `qgis_polygon_area`: square metres on each polygon, measured in a projected
+  CRS and written on the source CRS. `$area` in `qgis_expression` stays
+  layer units. The committed zone assets are not rewritten.
+
+Full mode only. No Processing. The open project is unchanged. Calls that
+omit arguments on tools that already existed dispatch the same body as before.
+
+### Fixed
+
+- A non-UTF-8 byte in a trajectory CSV body is an encoding error. An ASCII
+  header no longer lets that failure ask for a different `sample_rate`.
+- `qgis_clip` writes a polygon that only shares a boundary with the study
+  area as that shared edge. `qgis_erase` still drops a line left over from
+  a polygon difference.
+
 ## v1.29.0 — 2026-12-17 — field summary, key join, raster sample, nearest, erase
 
 ### Added

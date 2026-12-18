@@ -405,6 +405,9 @@ class QgisMCPServer(QObject):
                 "sample_raster": self.sample_raster,
                 "nearest": self.nearest,
                 "erase": self.erase,
+                "trajectory_lines": self.trajectory_lines,
+                "length_in_zones": self.length_in_zones,
+                "polygon_area": self.polygon_area,
                 "make_grid": self.make_grid,
                 "mesh_cells": self.mesh_cells,
                 "run_recipe": self.run_recipe,
@@ -5731,12 +5734,15 @@ class QgisMCPServer(QObject):
             return None
         return geom
 
-    def _same_type_parts(self, geom, geom_type):
-        """Drop pieces that are not the input geometry type.
+    def _same_type_parts(self, geom, geom_type, drop_other_type=False):
+        """Drop collection pieces that are not the input geometry type.
 
-        A polygon difference can leave a bare line. That line is not a
-        collection, so it used to be written into a polygon layer.
+        ``drop_other_type`` also drops a bare geometry of another type.
+        Erase sets it, so a line left over from a polygon difference is not
+        written. Clip leaves it off, so a shared edge is written as a line.
         """
+        from .geometry import keep_single_part
+
         if geom is None or geom.isEmpty():
             return None
         try:
@@ -5746,10 +5752,12 @@ class QgisMCPServer(QObject):
         collection = getattr(QgsWkbTypes, "GeometryCollection", None)
         is_collection = collection is not None and flat == collection
         if not is_collection:
+            matches = None
             try:
-                if geom.type() == geom_type:
-                    return geom
+                matches = geom.type() == geom_type
             except Exception:
+                matches = None
+            if keep_single_part(matches, drop_other_type):
                 return geom
             return None
         try:
@@ -6434,7 +6442,7 @@ class QgisMCPServer(QObject):
                         cut = geom.difference(mask)
                     except Exception:
                         continue
-            cut = self._same_type_parts(cut, geom_type)
+            cut = self._same_type_parts(cut, geom_type, drop_other_type=True)
             cut = self._force_multi(cut)
             if cut is None:
                 continue
@@ -6450,6 +6458,397 @@ class QgisMCPServer(QObject):
             "n_input": n_input,
             "n_overlay": n_overlay,
             "n_output": len(written),
+        }
+
+    def _n_features_capped(self, layer, cap):
+        """Feature count, stopping once the count passes ``cap``. -1 counts are walked."""
+        try:
+            counted = int(layer.featureCount())
+        except Exception:
+            counted = -1
+        if counted > cap:
+            return counted
+        if counted >= 0:
+            return counted
+        counted = 0
+        for _feat in layer.getFeatures():
+            counted += 1
+            if counted > cap:
+                break
+        return counted
+
+    def _into_crs(self, layer, authid, name):
+        """Copy ``layer`` into ``authid`` when it is not already that CRS."""
+        dest = QgsCoordinateReferenceSystem(authid)
+        if not dest.isValid():
+            raise Exception("crs")
+        same = False
+        try:
+            same = layer.crs() == dest
+        except Exception:
+            same = False
+        if same:
+            return layer
+        return self._memory_copy(layer, name, dest_crs=dest)
+
+    def trajectory_lines(
+        self,
+        input_path,
+        output_path,
+        lon_col="lon",
+        lat_col="lat",
+        time_col="datetime",
+        id_col="trip_id",
+        mode_col=None,
+        sample_rate=1.0,
+        max_points=None,
+    ):
+        """One line per trip_id from a CSV. Does not touch iface or the project.
+
+        Points stay in file order. The read stops at the point cap.
+        """
+        import csv
+
+        from .trajectory_lines import (
+            MAX_POINTS,
+            CapExceeded,
+            arg_detail,
+            check_max_points,
+            check_sample_rate,
+            empty_detail,
+            encoding_detail,
+            stream_lines,
+        )
+
+        if not os.path.isfile(input_path):
+            raise Exception("LAYER_NOT_FOUND: %s" % input_path)
+        if max_points is None:
+            max_points = MAX_POINTS
+        rate = check_sample_rate(sample_rate)
+        cap = check_max_points(max_points)
+        if rate is None:
+            raise Exception(arg_detail("sample_rate", sample_rate))
+        if cap is None:
+            raise Exception(arg_detail("max_points", max_points))
+        if mode_col is not None and not str(mode_col).strip():
+            mode_col = None
+        elif isinstance(mode_col, str):
+            mode_col = mode_col.strip()
+        required = [lon_col, lat_col, time_col, id_col]
+        if mode_col:
+            required.append(mode_col)
+        try:
+            with open(input_path, encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                names = [name for name in (reader.fieldnames or []) if isinstance(name, str)]
+                for column in required:
+                    if column not in names:
+                        raise Exception("FIELD_NOT_FOUND: %s. Available: %s" % (column, names))
+                built = stream_lines(
+                    reader,
+                    lon_col=lon_col,
+                    lat_col=lat_col,
+                    time_col=time_col,
+                    id_col=id_col,
+                    mode_col=mode_col,
+                    sample_rate=rate,
+                    max_points=cap,
+                )
+        except CapExceeded as err:
+            raise Exception(str(err)) from None
+        except UnicodeError:
+            raise Exception(encoding_detail(input_path)) from None
+        if not built["lines"]:
+            raise Exception(
+                empty_detail(
+                    built["n_rows"], built["n_points"], built["n_short"], built["n_skipped"]
+                )
+            )
+        fields = QgsFields()
+        fields.append(QgsField("trip_id", QVariant.String))
+        fields.append(QgsField("n_points", QVariant.Int))
+        fields.append(QgsField("datetime_start", QVariant.String))
+        fields.append(QgsField("datetime_end", QVariant.String))
+        if mode_col:
+            fields.append(QgsField("mode", QVariant.String))
+        mem = QgsVectorLayer("LineString?crs=EPSG:4326", "trajectory_lines", "memory")
+        if not mem.isValid():
+            raise Exception("WRITE_FAILED: could not create trajectory lines")
+        crs = QgsCoordinateReferenceSystem("EPSG:4326")
+        if crs.isValid():
+            mem.setCrs(crs)
+        provider = mem.dataProvider()
+        provider.addAttributes(fields.toList())
+        mem.updateFields()
+        written = []
+        for record in built["lines"]:
+            points = [QgsPointXY(xy[0], xy[1]) for xy in record["coordinates"]]
+            geom = QgsGeometry.fromPolylineXY(points)
+            if geom is None or geom.isEmpty():
+                continue
+            feature = QgsFeature(mem.fields())
+            attrs = [
+                record["trip_id"],
+                int(record["n_points"]),
+                record["datetime_start"],
+                record["datetime_end"],
+            ]
+            if mode_col:
+                attrs.append(record.get("mode"))
+            feature.setAttributes(attrs)
+            feature.setGeometry(geom)
+            written.append(feature)
+        if not written:
+            raise Exception(
+                empty_detail(
+                    built["n_rows"], built["n_points"], built["n_short"], built["n_skipped"]
+                )
+            )
+        path_written = self._write_features(mem, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_rows": built["n_rows"],
+            "n_points": built["n_points"],
+            "n_lines": len(written),
+            "n_skipped": built["n_skipped"],
+            "n_short": built["n_short"],
+            "n_mixed_mode": built["n_mixed_mode"],
+            "crs": "EPSG:4326",
+            "sample_rate": built["sample_rate"],
+            "downsampled": built["downsampled"],
+        }
+
+    def length_in_zones(self, zones_path, lines_path, output_path, field_name=None):
+        """Metres of line inside each polygon. Polygons are written in their own CRS.
+
+        A geographic line is measured in a projected CRS. A crossing line is
+        split and only the inside piece is summed. Does not touch iface.
+        """
+        from .aggregate import unique_field_name
+        from .geometry import (
+            MAX_MEASURE_FEATURES,
+            length_crs_detail,
+            length_empty_detail,
+            length_geometry_detail,
+            length_roles_ok,
+            length_too_many_detail,
+            map_length_m,
+            plan_buffer,
+            sum_zone_length,
+        )
+
+        zones = self._load_vector(zones_path, "_length_zones")
+        lines = self._load_vector(lines_path, "_length_lines")
+        zone_geom = self._geom_label(zones)
+        line_geom = self._geom_label(lines)
+        zone_crs = self._crs_label(zones)
+        line_crs = self._crs_label(lines)
+        if not length_roles_ok(zone_geom, line_geom):
+            raise Exception(length_geometry_detail(zone_geom, zone_crs, line_geom, line_crs))
+        n_zones = self._n_features_capped(zones, MAX_MEASURE_FEATURES)
+        n_lines = self._n_features_capped(lines, MAX_MEASURE_FEATURES)
+        if n_zones > MAX_MEASURE_FEATURES or n_lines > MAX_MEASURE_FEATURES:
+            raise Exception(length_too_many_detail(n_zones, n_lines, MAX_MEASURE_FEATURES))
+        crs = lines.crs()
+        geographic = False
+        unit = "unknown"
+        lon, lat = None, None
+        if crs is not None and crs.isValid():
+            try:
+                geographic = bool(crs.isGeographic())
+            except Exception:
+                geographic = False
+            unit = self._distance_unit_key(crs)
+            lon, lat = self._centroid_lonlat(lines, crs)
+        plan = plan_buffer(line_crs, geographic, unit, lon, lat)
+        if plan is None:
+            raise Exception(length_crs_detail(line_crs))
+        measure_crs, metres_per_unit, reproject = plan
+        try:
+            if reproject:
+                lines_work = self._into_crs(lines, measure_crs, "_length_lines_m")
+                zones_work = self._into_crs(zones, measure_crs, "_length_zones_m")
+            else:
+                lines_work = lines
+                zones_work = self._into_crs(zones, measure_crs, "_length_zones_m")
+        except Exception:
+            raise Exception(length_crs_detail(line_crs)) from None
+        index = QgsSpatialIndex(lines_work.getFeatures())
+        line_feats = {}
+        for feat in lines_work.getFeatures():
+            line_feats[feat.id()] = feat
+        zone_measured = list(zones_work.getFeatures())
+        zone_original = list(zones.getFeatures())
+        if len(zone_measured) != len(zone_original):
+            raise Exception(length_crs_detail(line_crs))
+        n_lines = len(line_feats)
+        n_zones = len(zone_original)
+        lengths = []
+        positive = False
+        for measured in zone_measured:
+            geom = measured.geometry()
+            pieces = []
+            if geom is not None and not geom.isEmpty():
+                try:
+                    hits = index.intersects(geom.boundingBox())
+                except Exception:
+                    hits = []
+                for fid in hits:
+                    line_feat = line_feats.get(fid)
+                    if line_feat is None:
+                        continue
+                    line = line_feat.geometry()
+                    if line is None or line.isEmpty():
+                        continue
+                    try:
+                        if not geom.intersects(line):
+                            continue
+                        inter = geom.intersection(line)
+                    except Exception:
+                        continue
+                    if inter is None or inter.isEmpty():
+                        continue
+                    try:
+                        piece = map_length_m(inter.length(), metres_per_unit)
+                    except Exception:
+                        piece = None
+                    pieces.append(piece)
+            length = sum_zone_length(pieces)
+            if length > 0.0:
+                positive = True
+            lengths.append(length)
+        if not positive:
+            raise Exception(
+                length_empty_detail(n_lines, line_geom, line_crs, n_zones, zone_geom, zone_crs)
+            )
+        requested = (field_name or "").strip() or "length_m"
+        out_name = unique_field_name(requested, [field.name() for field in zones.fields()])
+        out_fields = QgsFields()
+        for field in zones.fields():
+            out_fields.append(QgsField(field))
+        out_fields.append(QgsField(out_name, QVariant.Double))
+        wkb = QgsWkbTypes.displayString(zones.wkbType()) or "MultiPolygon"
+        out = self._memory_fields(zones, "length_in_zones", wkb, out_fields)
+        written = []
+        total = 0.0
+        n_with = 0
+        for original, length in zip(zone_original, lengths):
+            if length > 0.0:
+                n_with += 1
+            total += length
+            feature = QgsFeature(out.fields())
+            attrs = list(original.attributes())
+            attrs.append(length)
+            feature.setAttributes(attrs)
+            geom = original.geometry()
+            if geom is not None and not geom.isEmpty():
+                feature.setGeometry(QgsGeometry(geom))
+            written.append(feature)
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_zones": n_zones,
+            "n_lines": n_lines,
+            "n_with_length": n_with,
+            "total_length_m": total,
+            "field_name": out_name,
+            "measure_crs": measure_crs,
+            "source_crs": zone_crs,
+        }
+
+    def polygon_area(self, path, output_path, field_name=None):
+        """Square metres on each polygon, written in the source CRS.
+
+        Measured in a projected CRS. Does not touch iface or the project.
+        """
+        from .aggregate import unique_field_name
+        from .geometry import (
+            MAX_MEASURE_FEATURES,
+            area_crs_detail,
+            area_empty_detail,
+            area_geometry_detail,
+            area_geometry_ok,
+            area_too_many_detail,
+            map_area_m2,
+            plan_buffer,
+        )
+
+        layer = self._load_vector(path, "_area_in")
+        geom_label = self._geom_label(layer)
+        crs_label = self._crs_label(layer)
+        if not area_geometry_ok(geom_label):
+            raise Exception(area_geometry_detail(geom_label, crs_label))
+        n_input = self._n_features_capped(layer, MAX_MEASURE_FEATURES)
+        if n_input > MAX_MEASURE_FEATURES:
+            raise Exception(area_too_many_detail(n_input, MAX_MEASURE_FEATURES))
+        crs = layer.crs()
+        geographic = False
+        unit = "unknown"
+        lon, lat = None, None
+        if crs is not None and crs.isValid():
+            try:
+                geographic = bool(crs.isGeographic())
+            except Exception:
+                geographic = False
+            unit = self._distance_unit_key(crs)
+            lon, lat = self._centroid_lonlat(layer, crs)
+        plan = plan_buffer(crs_label, geographic, unit, lon, lat)
+        if plan is None:
+            raise Exception(area_crs_detail(crs_label))
+        measure_crs, metres_per_unit, reproject = plan
+        transform = None
+        if reproject:
+            dest = QgsCoordinateReferenceSystem(measure_crs)
+            if not dest.isValid():
+                raise Exception(area_crs_detail(crs_label))
+            try:
+                transform = QgsCoordinateTransform(layer.crs(), dest, QgsProject.instance())
+            except Exception:
+                raise Exception(area_crs_detail(crs_label)) from None
+        requested = (field_name or "").strip() or "area_m2"
+        out_name = unique_field_name(requested, [field.name() for field in layer.fields()])
+        out_fields = QgsFields()
+        for field in layer.fields():
+            out_fields.append(QgsField(field))
+        out_fields.append(QgsField(out_name, QVariant.Double))
+        wkb = QgsWkbTypes.displayString(layer.wkbType()) or "Polygon"
+        out = self._memory_fields(layer, "polygon_area", wkb, out_fields)
+        written = []
+        total = 0.0
+        n_with = 0
+        for feat in layer.getFeatures():
+            geom = feat.geometry()
+            area = None
+            if geom is not None and not geom.isEmpty():
+                work = QgsGeometry(geom)
+                if transform is not None:
+                    try:
+                        work.transform(transform)
+                    except Exception:
+                        raise Exception(area_crs_detail(crs_label)) from None
+                area = map_area_m2(work.area(), metres_per_unit)
+            if area is not None:
+                n_with += 1
+                total += area
+            feature = QgsFeature(out.fields())
+            attrs = list(feat.attributes())
+            attrs.append(area)
+            feature.setAttributes(attrs)
+            if geom is not None and not geom.isEmpty():
+                feature.setGeometry(QgsGeometry(geom))
+            written.append(feature)
+        if n_with == 0:
+            raise Exception(area_empty_detail(len(written), geom_label, crs_label))
+        path_written = self._write_features(out, written, output_path)
+        return {
+            "output_path": os.path.abspath(path_written),
+            "n_input": len(written),
+            "n_output": len(written),
+            "n_with_area": n_with,
+            "total_area_m2": total,
+            "field_name": out_name,
+            "measure_crs": measure_crs,
+            "source_crs": crs_label,
         }
 
     def buffer(self, path, output_path, distance_m):

@@ -46,7 +46,7 @@ The headless runner injects a stub `iface` that no-ops UI calls. Every command
 handler that doesn't touch the canvas / layer-tree-view works in both transports
 for free — a v0.4 architectural promise that v0.5+ tools inherit.
 
-## Tools (43 standalone — 42 workflow + `qgis_eval`; 5 grouped in compound mode)
+## Tools (46 standalone — 45 workflow + `qgis_eval`; 5 grouped in compound mode)
 
 | Tool | Purpose |
 |---|---|
@@ -61,6 +61,9 @@ for free — a v0.4 architectural promise that v0.5+ tools inherit.
 | `qgis_sample_raster` | Raster value at each point; writes GeoPackage / GeoJSON. Full mode only |
 | `qgis_nearest` | Nearest feature and its distance in metres; writes GeoPackage / GeoJSON. Full mode only |
 | `qgis_erase` | Remove the part of each feature inside a polygon mask; writes GeoPackage / GeoJSON. Full mode only |
+| `qgis_trajectory_lines` | One line per trip from a trajectory CSV; writes GeoPackage / GeoJSON. Full mode only |
+| `qgis_length_in_zones` | Metres of line inside each polygon; writes GeoPackage / GeoJSON. Full mode only |
+| `qgis_polygon_area` | Polygon area in square metres; writes GeoPackage / GeoJSON. Full mode only |
 | `qgis_make_grid` | Metre fishnet of square polygons over an extent; writes GeoPackage / GeoJSON. Does not replace the JIS L3 mesh. Full mode only |
 | `qgis_mesh_cells` | One polygon per JIS mesh code (1 km / 500 m) in a CSV column; writes GeoPackage / GeoJSON on JGD2011. Full mode only |
 | `qgis_expression` | Calculated column and/or filter from a QGIS expression; writes GeoPackage / GeoJSON. Full mode only |
