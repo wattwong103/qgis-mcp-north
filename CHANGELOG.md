@@ -23,6 +23,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Full mode only. No Processing. The open project is unchanged. Calls that
 omit arguments on tools that already existed dispatch the same body as before.
 
+### Fixed
+
+- A non-UTF-8 byte in a trajectory CSV body is an encoding error. An ASCII
+  header no longer lets that failure ask for a different `sample_rate`.
+- `qgis_clip` writes a polygon that only shares a boundary with the study
+  area as that shared edge. `qgis_erase` still drops a line left over from
+  a polygon difference.
+
 ## v1.29.0 — 2026-12-17 — field summary, key join, raster sample, nearest, erase
 
 ### Added

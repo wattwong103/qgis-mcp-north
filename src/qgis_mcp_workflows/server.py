@@ -2320,6 +2320,11 @@ def qgis_trajectory_lines(
             raise TrajectoryLinesTooManyError(message) from err
         if "TRAJECTORY_LINES_EMPTY" in message:
             raise TrajectoryLinesEmptyError(message) from err
+        if "TRAJECTORY_LINES_ENCODING" in message:
+            raise InvalidArgumentError(
+                message,
+                next_step="save the trajectory CSV as UTF-8, then retry qgis_trajectory_lines",
+            ) from err
         if "TRAJECTORY_LINES_ARG" in message:
             raise InvalidArgumentError(
                 message,

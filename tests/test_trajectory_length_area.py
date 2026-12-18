@@ -30,6 +30,7 @@ from qgis_mcp_workflows.trajectory_lines import (
     check_max_points,
     check_sample_rate,
     empty_detail,
+    encoding_detail,
     stream_lines,
     stride_for,
 )
@@ -492,6 +493,67 @@ def test_png_aggregate_and_expression_handlers_stay_put():
     expression_handler = _function_body(plugin, "apply_expression")
     assert "plan_buffer" not in expression_handler
     assert "area_m2" not in expression_handler
+
+
+def test_a_non_utf8_body_is_an_encoding_error_not_sample_rate(fake_executor, tmp_path):
+    import io
+
+    from qgis_mcp_workflows.server import _csv_fieldnames, qgis_trajectory_lines
+
+    csv_path = tmp_path / "trips.csv"
+    header = b"lon,lat,datetime,trip_id\n"
+    row = b"139.7,35.6,2020-01-01 00:00:00,trip\n"
+    # Past the first decode buffer, so the ASCII header check does not see the byte.
+    padding = row * ((io.DEFAULT_BUFFER_SIZE // len(row)) + 2)
+    csv_path.write_bytes(header + padding + b"\xff\n")
+    assert _csv_fieldnames(str(csv_path), "qgis_trajectory_lines") == [
+        "lon",
+        "lat",
+        "datetime",
+        "trip_id",
+    ]
+    with pytest.raises(UnicodeError), csv_path.open(encoding="utf-8-sig", newline="") as handle:
+        handle.read()
+    detail = encoding_detail(str(csv_path))
+    assert detail.startswith("TRAJECTORY_LINES_ENCODING:")
+    assert "sample_rate" not in detail
+    assert "TRAJECTORY_LINES_ARG" not in detail
+    out = tmp_path / "lines.gpkg"
+
+    def fail(_params):
+        raise ExecutorError("trajectory_lines", detail)
+
+    fake_executor.responses["trajectory_lines"] = fail
+    with pytest.raises(InvalidArgumentError, match="UTF-8") as caught:
+        qgis_trajectory_lines(input_path=str(csv_path), output_path=str(out))
+    text = str(caught.value)
+    assert "sample_rate" not in text
+    assert "Next:" in text
+    assert "UTF-8" in text
+    body = _function_body(REPO / "qgis_mcp_workflows_plugin" / "plugin.py", "trajectory_lines")
+    handler = body[body.index("except UnicodeError"): body.index("if not built")]
+    assert "encoding_detail(input_path)" in handler
+    assert "arg_detail" not in handler
+
+
+def test_clip_writes_a_shared_edge_and_erase_still_drops_a_leftover_line():
+    from qgis_mcp_workflows_plugin.geometry import keep_single_part
+
+    # A polygon that only shares a boundary comes back as a line. Clip writes it.
+    assert keep_single_part(False, False) is True
+    # Erase drops that line so it is not stored on a polygon layer.
+    assert keep_single_part(False, True) is False
+    assert keep_single_part(True, True) is True
+    assert keep_single_part(True, False) is True
+    assert keep_single_part(None, True) is True
+    plugin = REPO / "qgis_mcp_workflows_plugin" / "plugin.py"
+    clip = _function_body(plugin, "clip")
+    erase = _function_body(plugin, "erase")
+    helper = _function_body(plugin, "_same_type_parts")
+    assert "_same_type_parts(cut, geom_type)" in clip
+    assert "drop_other_type" not in clip
+    assert "drop_other_type=True" in erase
+    assert "keep_single_part" in helper
 
 
 def test_plugin_handlers_measure_without_iface_or_processing():

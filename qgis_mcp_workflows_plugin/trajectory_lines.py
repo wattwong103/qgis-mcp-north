@@ -72,6 +72,14 @@ def arg_detail(name, value):
     return f"TRAJECTORY_LINES_ARG: {name}={value!r} is not accepted."
 
 
+def encoding_detail(path):
+    """A body byte is not UTF-8. The header may already have been read as ASCII."""
+    return (
+        f"TRAJECTORY_LINES_ENCODING: a byte in {path!r} is not UTF-8. "
+        "The header can be ASCII, so this is the body. No lines were written."
+    )
+
+
 class CapExceeded(Exception):
     """The next kept point would pass the cap. Iteration has stopped."""
 

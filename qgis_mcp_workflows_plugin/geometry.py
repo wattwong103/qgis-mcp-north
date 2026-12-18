@@ -198,6 +198,21 @@ def voronoi_geometry_detail(geom, crs):
     return f"VORONOI_GEOMETRY: layer must be points. layer is {geom} ({crs})."
 
 
+def keep_single_part(type_matches, drop_other_type):
+    """Whether a non-collection geometry is written.
+
+    Clip leaves ``drop_other_type`` false, so a polygon that only shares an
+    edge is written as that line. Erase sets it, so a line left from a
+    polygon difference is dropped. ``type_matches`` is None when the type
+    cannot be read, and that geometry is kept on either path.
+    """
+    if not drop_other_type:
+        return True
+    if type_matches is None:
+        return True
+    return bool(type_matches)
+
+
 MAX_MEASURE_FEATURES = 250_000
 
 

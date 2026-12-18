@@ -5734,12 +5734,15 @@ class QgisMCPServer(QObject):
             return None
         return geom
 
-    def _same_type_parts(self, geom, geom_type):
-        """Drop pieces that are not the input geometry type.
+    def _same_type_parts(self, geom, geom_type, drop_other_type=False):
+        """Drop collection pieces that are not the input geometry type.
 
-        A polygon difference can leave a bare line. That line is not a
-        collection, so it used to be written into a polygon layer.
+        ``drop_other_type`` also drops a bare geometry of another type.
+        Erase sets it, so a line left over from a polygon difference is not
+        written. Clip leaves it off, so a shared edge is written as a line.
         """
+        from .geometry import keep_single_part
+
         if geom is None or geom.isEmpty():
             return None
         try:
@@ -5749,10 +5752,12 @@ class QgisMCPServer(QObject):
         collection = getattr(QgsWkbTypes, "GeometryCollection", None)
         is_collection = collection is not None and flat == collection
         if not is_collection:
+            matches = None
             try:
-                if geom.type() == geom_type:
-                    return geom
+                matches = geom.type() == geom_type
             except Exception:
+                matches = None
+            if keep_single_part(matches, drop_other_type):
                 return geom
             return None
         try:
@@ -6437,7 +6442,7 @@ class QgisMCPServer(QObject):
                         cut = geom.difference(mask)
                     except Exception:
                         continue
-            cut = self._same_type_parts(cut, geom_type)
+            cut = self._same_type_parts(cut, geom_type, drop_other_type=True)
             cut = self._force_multi(cut)
             if cut is None:
                 continue
@@ -6511,6 +6516,7 @@ class QgisMCPServer(QObject):
             check_max_points,
             check_sample_rate,
             empty_detail,
+            encoding_detail,
             stream_lines,
         )
 
@@ -6551,7 +6557,7 @@ class QgisMCPServer(QObject):
         except CapExceeded as err:
             raise Exception(str(err)) from None
         except UnicodeError:
-            raise Exception(arg_detail("input_path", input_path)) from None
+            raise Exception(encoding_detail(input_path)) from None
         if not built["lines"]:
             raise Exception(
                 empty_detail(
