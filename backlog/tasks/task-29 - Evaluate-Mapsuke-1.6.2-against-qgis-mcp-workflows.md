@@ -1,7 +1,7 @@
 ---
 id: TASK-29
 title: Evaluate Mapsuke 1.6.2 against qgis-mcp-workflows
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -55,3 +55,5 @@ version line. The result is `docs/mapsuke-evaluation.md`:
   changed it. The Qt timer finding is one of those corrections (TASK-34).
 - The PR's file count passes the 15-file guideline, at North's request to fold everything into one PR.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07.
