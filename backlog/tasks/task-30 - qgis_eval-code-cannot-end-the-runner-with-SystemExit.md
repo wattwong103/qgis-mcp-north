@@ -1,7 +1,7 @@
 ---
 id: TASK-30
 title: qgis_eval code cannot end the runner with SystemExit
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -52,3 +52,5 @@ Implemented on `chore/mapsuke-evaluation`, commit "fix: TASK-30 ...".
   plugin's QTimer slot, but what an uncaught `SystemExit` did there before is still unverified.
 - #4: full suite and ruff clean (see PR #58).
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07. Closed on 2026-12-22 at North's request ("call it done") with AC #3 not run; those checks moved to TASK-36.

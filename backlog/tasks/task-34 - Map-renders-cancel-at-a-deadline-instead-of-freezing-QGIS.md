@@ -1,7 +1,7 @@
 ---
 id: TASK-34
 title: Map renders cancel at a deadline instead of freezing QGIS
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -83,3 +83,5 @@ Implemented on `chore/mapsuke-evaluation`, commit "feat: TASK-34 ...".
   says that exports cannot be cancelled.
 - #5 not done: no QGIS Desktop was reachable.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07. Closed on 2026-12-22 at North's request ("call it done") with AC #2, #5 not run; those checks moved to TASK-36.

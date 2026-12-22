@@ -1,7 +1,7 @@
 ---
 id: TASK-33
 title: Headless calls end at their deadline
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -64,3 +64,5 @@ Implemented on `chore/mapsuke-evaluation`, commit "fix: TASK-33 ...".
 - RED check: with the group kill disabled, the grandchild case hung past 40 s. With it, the case ends in about
   2 s.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07. Closed on 2026-12-22 at North's request ("call it done") with AC #4 not run; those checks moved to TASK-36.

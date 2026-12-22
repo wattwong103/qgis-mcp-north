@@ -1,7 +1,7 @@
 ---
 id: TASK-31
 title: Large PNG figures attach a scaled preview instead of none
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -58,3 +58,5 @@ Implemented on `chore/mapsuke-evaluation`, commit "feat: TASK-31 ...".
 - #4: `tests/test_preview.py`: under the cap, over the cap (PNG path and JPEG path), Pillow missing, an unscalable
   file, the file unchanged (sha256), and the note's place in `CallToolResult`.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07.

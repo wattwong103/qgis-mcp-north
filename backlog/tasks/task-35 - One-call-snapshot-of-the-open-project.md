@@ -1,7 +1,7 @@
 ---
 id: TASK-35
 title: One-call snapshot of the open project
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -72,3 +72,5 @@ Implemented on `chore/mapsuke-evaluation`, commit "feat: TASK-35 ...", version 1
 - Tool counts went from 37 to 38. `pyproject.toml`, `metadata.txt` and `uv.lock` are at 1.28.0. CHANGELOG 1.28.0
   also carries the unreleased TASK-27 and TASK-28 entries.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07. Closed on 2026-12-22 at North's request ("call it done") with AC #1, #3 not run; those checks moved to TASK-36.

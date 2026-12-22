@@ -1,7 +1,7 @@
 ---
 id: TASK-32
 title: qgis_eval description lists the known crash and hang traps
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-07 06:20'
 labels:
@@ -64,3 +64,5 @@ from the cloud session. The runs are recorded in DESIGN.md §4 and in PR #58.
   - `qgis._3d`, labels on large polygons, pandas datetimes: not tried.
 - #4: `tests/test_eval.py::test_description_lists_the_confirmed_crash_traps` checks the description and DESIGN.md.
 <!-- SECTION:NOTES:END -->
+
+Merged in PR #58 (wattwong103/qgis-mcp-north) on 2026-12-07.
