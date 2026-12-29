@@ -2,7 +2,9 @@
 
 Uses monkeypatched home/appdata directories so we never touch the real QGIS profile
 or Claude Desktop config. Symlink creation may fall back to a junction on Windows
-without admin; tests assert the target exists either way.
+without admin; tests assert the target exists either way. A link a test sets up
+itself goes through ``_dir_link``, which makes a junction where the host refuses
+a symlink, so these tests also run on Windows without Developer Mode.
 """
 
 from __future__ import annotations
@@ -37,6 +39,26 @@ def install_mod(tmp_path, monkeypatch):
     monkeypatch.setattr(install, "_appdata", lambda: fake_appdata)
 
     yield install
+
+
+_ERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def _dir_link(link: Path, source: Path) -> None:
+    """Set up a directory link before the call under test, on any host.
+
+    A symlink where the host allows one. Windows refuses that without Developer
+    Mode or admin (WinError 1314), so there it is a real junction, made with
+    CPython's ``_winapi`` rather than install.py's own link code.
+    """
+    try:
+        link.symlink_to(source, target_is_directory=True)
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != _ERROR_PRIVILEGE_NOT_HELD:
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(source), str(link))
 
 
 # ── qgis_plugins_dir ────────────────────────────────────────────────────────
@@ -123,14 +145,27 @@ def test_qgis_plugins_dir_qgis4(install_mod, monkeypatch, platform):
     assert "QGIS4" in p.parts and "QGIS3" not in p.parts
 
 
+# These tests make real links. Spoofing darwin on Windows sends a refused
+# symlink (WinError 1314) down the POSIX branch, which has no junction
+# fallback, so a Windows host keeps its own platform and QGIS layout.
+_LINK_PLATFORM = "win32" if os.name == "nt" else "darwin"
+
+
+def _qgis_root(tmp_path: Path) -> Path:
+    """The fixture's QGIS settings root on ``_LINK_PLATFORM``."""
+    if _LINK_PLATFORM == "win32":
+        return tmp_path / "appdata" / "QGIS"
+    return tmp_path / "home" / "Library" / "Application Support" / "QGIS"
+
+
 def _make_qgis4_base(install_mod, monkeypatch, tmp_path):
     """Pretend QGIS 4 Desktop has run once: only its QGIS/QGIS4 dir exists.
 
     Built from literal segments, not from install.py's own path helpers, so an
     off-by-one in those helpers cannot make this test agree with itself.
     """
-    monkeypatch.setattr(sys, "platform", "darwin")
-    base = tmp_path / "home" / "Library" / "Application Support" / "QGIS" / "QGIS4"
+    monkeypatch.setattr(sys, "platform", _LINK_PLATFORM)
+    base = _qgis_root(tmp_path) / "QGIS4"
     base.mkdir(parents=True)
     return base / "profiles" / "default" / "python" / "plugins" / "qgis_mcp_workflows_plugin"
 
@@ -146,12 +181,11 @@ def test_install_plugin_links_qgis4_when_present(install_mod, monkeypatch, tmp_p
         assert q4_target.resolve() == install_mod.PLUGIN_SRC.resolve()
 
 
-def test_install_plugin_skips_qgis4_when_absent(install_mod, monkeypatch):
+def test_install_plugin_skips_qgis4_when_absent(install_mod, monkeypatch, tmp_path):
     """No QGIS 4 on the machine: don't invent a QGIS4 settings tree."""
-    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", _LINK_PLATFORM)
     install_mod.install_plugin("default")
-    support = install_mod._home() / "Library" / "Application Support" / "QGIS"
-    assert not (support / "QGIS4").exists()
+    assert not (_qgis_root(tmp_path) / "QGIS4").exists()
 
 
 def test_uninstall_plugin_removes_qgis4_link(install_mod, monkeypatch, tmp_path):
@@ -447,7 +481,7 @@ def test_second_install_keeps_a_windows_junction(install_mod, monkeypatch, capsy
     monkeypatch.setattr(sys, "platform", "win32")
     target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
     target.parent.mkdir(parents=True)
-    target.symlink_to(install_mod.PLUGIN_SRC, target_is_directory=True)
+    _dir_link(target, install_mod.PLUGIN_SRC)
     _as_windows_junction(monkeypatch, install_mod, target)
     _refuse_rmtree(monkeypatch, install_mod)
 
@@ -462,7 +496,7 @@ def test_uninstall_removes_a_windows_junction_not_the_tree(install_mod, monkeypa
     monkeypatch.setattr(sys, "platform", "win32")
     target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
     target.parent.mkdir(parents=True)
-    target.symlink_to(install_mod.PLUGIN_SRC, target_is_directory=True)
+    _dir_link(target, install_mod.PLUGIN_SRC)
     _as_windows_junction(monkeypatch, install_mod, target)
     _refuse_rmtree(monkeypatch, install_mod)
 
@@ -541,9 +575,14 @@ def test_windows_symlink_denial_uses_a_junction(install_mod, monkeypatch):
         lambda self, *args, **kwargs: (_ for _ in ()).throw(OSError(1314, "privilege")),
     )
     seen: list[tuple[str, str]] = []
+    real_set = install_mod._set_junction_reparse
 
     def fake_set(link, source):
         seen.append((link, source))
+        if os.name == "nt":
+            # The real reparse call needs no privilege; the symlink below does.
+            real_set(link, source)
+            return
         os.rmdir(link)
         os.symlink(source, link, target_is_directory=True)
 
@@ -556,7 +595,8 @@ def test_windows_symlink_denial_uses_a_junction(install_mod, monkeypatch):
     target = install_mod.install_plugin("default")
     assert seen
     assert Path(seen[0][1]).resolve() == install_mod.PLUGIN_SRC.resolve()
-    assert target.is_symlink()
+    # Python before 3.13 does not count a junction as a symlink.
+    assert target.is_symlink() or os.path.isjunction(target)
     assert target.resolve() == install_mod.PLUGIN_SRC.resolve()
 
 
@@ -626,7 +666,7 @@ def test_junction_to_another_directory_is_unlinked_not_followed(install_mod, mon
     marker.write_text("keep")
     target = install_mod.qgis_plugins_dir("default") / "qgis_mcp_workflows_plugin"
     target.parent.mkdir(parents=True)
-    target.symlink_to(outside, target_is_directory=True)
+    _dir_link(target, outside)
     _as_windows_junction(monkeypatch, install_mod, target)
     _refuse_rmtree(monkeypatch, install_mod)
 
@@ -637,8 +677,9 @@ def test_junction_to_another_directory_is_unlinked_not_followed(install_mod, mon
     install_mod.install_plugin("default")
     # The junction mock hides lstat, so os.path.islink is not the check.
     # readlink is the OS target: the outside directory stays, the link moves.
+    # A real junction reads back with the ``\\?\`` prefix.
     assert marker.is_file()
-    assert os.readlink(target) == str(install_mod.PLUGIN_SRC)
+    assert os.readlink(target).removeprefix("\\\\?\\") == str(install_mod.PLUGIN_SRC)
 
 
 @pytest.mark.parametrize("profile", ["../evil", r"..\..\Windows", "C:/Windows", "", ".."])
@@ -659,15 +700,20 @@ def test_gui_config_does_not_pin_uv_from_the_current_directory(install_mod, monk
     real_bin = tmp_path / "bin"
     cwd.mkdir()
     real_bin.mkdir()
-    planted = cwd / "uv"
+    # Windows finds a command only under a PATHEXT extension.
+    exe = "uv.exe" if os.name == "nt" else "uv"
+    planted = cwd / exe
     planted.write_text("#!/bin/sh\n")
     planted.chmod(0o755)
-    real_uv = real_bin / "uv"
+    real_uv = real_bin / exe
     real_uv.write_text("#!/bin/sh\n")
     real_uv.chmod(0o755)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("PATH", os.pathsep.join((str(cwd), str(real_bin))))
-    assert install_mod._tool_command("uv", portable=False) == str(real_uv)
+    found = install_mod._tool_command("uv", portable=False)
+    assert found is not None
+    # which() spells the extension as PATHEXT does (``uv.EXE``).
+    assert os.path.normcase(found) == os.path.normcase(str(real_uv))
 
     monkeypatch.setenv("PATH", str(cwd))
     assert install_mod._tool_command("uv", portable=False) == "uv"

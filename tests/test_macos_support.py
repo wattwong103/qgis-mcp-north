@@ -171,7 +171,10 @@ def test_user_applications_path_with_spaces_and_unicode(monkeypatch, tmp_path, o
     launcher.parent.mkdir(parents=True)
     launcher.write_text("")
     monkeypatch.setenv("HOME", str(home))
-    assert HeadlessExecutor._resolve_launcher() == str(launcher)
+    # expanduser reads USERPROFILE on Windows, never HOME, and glob there can
+    # mix "/" and "\" in the match, so a Windows host compares normalised paths.
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert os.path.normpath(HeadlessExecutor._resolve_launcher()) == os.path.normpath(str(launcher))
 
 
 # ── bundle environment ─────────────────────────────────────────────────────

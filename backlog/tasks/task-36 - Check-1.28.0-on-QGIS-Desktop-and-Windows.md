@@ -28,6 +28,6 @@ Background: `backlog/docs/doc-10 - handoff-2026-12-07-claude-task-29.md` ("Verif
 - [ ] #1 Desktop, plugin transport: `qgis_eval("import sys; sys.exit(1)")` returns `executed: false` and QGIS stays open (TASK-30 #3)
 - [ ] #2 Desktop: a slow render is cancelled before the socket timeout and QGIS stays responsive. An example is about 60k labelled points with "show all labels" at 2500 px (TASK-34 #5)
 - [ ] #3 Desktop: `qgis_project_inspect()` returns `canvas` with the map view's extent, scale and CRS (TASK-35 #3)
-- [ ] #4 Windows: `uv run --no-sync pytest tests/test_headless_deadline.py` passes, which runs the `taskkill /T` path (TASK-33 #4)
+- [x] #4 Windows: `uv run --no-sync pytest tests/test_headless_deadline.py` passes, which runs the `taskkill /T` path (TASK-33 #4). ws, 2026-12-29, v1.30.0: 27 passed, 0 skipped (TASK-37 PR)
 - [ ] #5 North decides whether to keep `qgis_project_inspect` as its own tool (TASK-35 #1) and whether to keep the `process_server` guard, which no test tells apart on Qt 5 (TASK-34 #2)
 <!-- AC:END -->
